@@ -167,7 +167,7 @@ fn an_infinite_sample_previews_as_it_does_without_a_conversion() {
 
 /// A gray profile the engine cannot view as RGB, here one with a Lab connection space, is taken as sGray, on the
 /// canvas too: the preview keeps the document's numbers and says so. The same tone curve in a profile it can view
-/// is converted, without a warning.
+/// is converted, and sGray itself keeps its numbers, both without a warning.
 #[test]
 fn a_gray_profile_that_is_taken_as_sgray_is_reported() {
     let dot_gain = craft_cms::Builtin::DotGain20Compat.profile();
@@ -193,5 +193,8 @@ fn a_gray_profile_that_is_taken_as_sgray_is_reported() {
     assert!(warnings.iter().any(|w| w.contains("taken as sGray")), "{warnings:?}");
     let (numbers, shown, warnings) = tagged(dot_gain);
     assert!(!close(shown, numbers), "Dot Gain 20 % is converted: {numbers:?} to {shown:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (numbers, shown, warnings) = tagged(craft_cms::Builtin::SGray.profile());
+    assert_eq!(shown, numbers, "sGray needs no conversion");
     assert!(warnings.is_empty(), "{warnings:?}");
 }
