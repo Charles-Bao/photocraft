@@ -1722,8 +1722,8 @@ pub fn pcraft_full_composite(doc: &Document) -> Option<photocraft_raster::Rgba8I
 
 /// The ICC profile of the compositor's RGB pixels, including [`pcraft_full_composite`] and
 /// native reduced previews: an RGB document's own profile as stored,
-/// a gray document's gray profile as RGB, and sRGB for CMYK, Lab and documents without a usable
-/// profile ([`psd_thumbnail::composite_profile`]).
+/// a gray document's gray profile as RGB (the default working gray's when it has none), and sRGB
+/// for CMYK, Lab and RGB documents without a usable profile ([`psd_thumbnail::composite_profile`]).
 ///
 /// A gray document's RGB view gets an invertible colorant matrix ([`neutral_rgb_matrix`]), so
 /// viewers that invert the matrix accept the profile; `(v, v, v)` keeps the color of gray `v`.

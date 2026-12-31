@@ -73,7 +73,9 @@ fn thumbnail_bytes(w: u32, h: u32, jfif: &[u8]) -> Result<Vec<u8>, IoError> {
 
 /// The profile of the compositor's RGB output for `doc`: an RGB document's own (embedded when it
 /// parses, else sRGB), a gray document's gray profile seen as RGB, and sRGB for CMYK and Lab
-/// (which the compositor renders in sRGB).
+/// (which the compositor renders in sRGB). A gray document without a profile is in the default
+/// working gray (Dot Gain 20 %), as the canvas shows it and as a flat export tags it (#9325),
+/// not in sGray, which would show the same samples darker.
 pub(crate) fn composite_profile(doc: &Document) -> Profile {
     let space = match doc.mode {
         ColorMode::Grayscale | ColorMode::Bitmap | ColorMode::Duotone => ColorSpace::Gray,
@@ -83,7 +85,8 @@ pub(crate) fn composite_profile(doc: &Document) -> Profile {
     let own = doc.icc_profile.as_ref().and_then(|b| Profile::parse(b).ok()).filter(|p| p.color_space == space);
     match space {
         ColorSpace::Gray => {
-            own.and_then(|p| p.gray_as_rgb()).or_else(|| Builtin::SGray.profile().gray_as_rgb()).unwrap_or_else(|| Builtin::Srgb.profile().clone())
+            let gray = own.as_ref().or_else(|| craft_cms::builtin::default_for(ColorSpace::Gray));
+            gray.and_then(Profile::gray_as_rgb).or_else(|| Builtin::SGray.profile().gray_as_rgb()).unwrap_or_else(|| Builtin::Srgb.profile().clone())
         }
         _ => own.unwrap_or_else(|| Builtin::Srgb.profile().clone()),
     }
