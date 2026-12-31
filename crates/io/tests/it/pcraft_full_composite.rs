@@ -126,7 +126,8 @@ fn reduced_native_profiles_follow_the_compositor_color_model() {
 
     let srgb = Builtin::Srgb.profile().to_bytes();
     let gray = Builtin::GrayGamma22.profile();
-    let default_gray = Builtin::SGray.profile();
+    // A gray document without a profile is in the default working gray, as on the canvas.
+    let default_gray = craft_cms::builtin::default_for(ColorSpace::Gray).expect("a default gray profile");
     // `Err` names the gray profile whose RGB view the previews carry.
     for (mode, own, expected) in [
         (ColorMode::Rgb, None, Ok(srgb.clone())),
@@ -136,6 +137,8 @@ fn reduced_native_profiles_follow_the_compositor_color_model() {
         (ColorMode::Bitmap, Some(gray.to_bytes()), Err(gray)),
         (ColorMode::Duotone, Some(gray.to_bytes()), Err(gray)),
         (ColorMode::Grayscale, None, Err(default_gray)),
+        (ColorMode::Bitmap, None, Err(default_gray)),
+        (ColorMode::Duotone, None, Err(default_gray)),
         (ColorMode::Cmyk, Some(Builtin::CoatedCmyk.profile().to_bytes()), Ok(srgb.clone())),
         (ColorMode::Lab, Some(Builtin::LabD50.profile().to_bytes()), Ok(srgb.clone())),
     ] {
@@ -237,6 +240,30 @@ fn the_full_composite_carries_the_profile_of_its_pixels() {
     let linear = linear.with_encoded_bytes();
     g.icc_profile = Some(std::sync::Arc::new(linear.to_bytes().to_vec()));
     assert_rgb_view_of_gray(&full_icc(&g), &linear, "linear full composite");
+}
+
+#[test]
+/// A gray document without a profile is in the working gray, the one a flat export embeds for it
+/// (#9325). Its previews carry that gray as an RGB profile, so a reader that honours the profile
+/// sees what the flat export shows.
+fn an_untagged_gray_document_previews_in_the_gray_its_flat_export_embeds() {
+    let mut d = Document::new("gray", Size::new(40, 30), ColorMode::Grayscale, SampleType::U8);
+    let fmt = d.pixel_format();
+    let mut px = vec![0.0; fmt.channels()];
+    photocraft_raster::from_rgba_into(&fmt, [0.35, 0.35, 0.35, 1.0], &mut px);
+    let mut layer = Layer::raster("pixels", fmt);
+    layer.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 40, 30), &px);
+    d.layers.push(layer);
+    assert!(d.icc_profile.is_none());
+    let flat = photocraft_codecs::decode(&export(&d, "a.png", &ExportOptions::default()).expect("export").bytes).expect("png");
+    let gray = craft_cms::Profile::parse(&flat.icc.expect("a flat export names the gray it is in")).expect("profile");
+    let bytes = export(&d, "a.pcraft", &on()).expect("export").bytes;
+    let zip = ZipReader::new(&bytes).expect("zip");
+    for name in ["thumb.png", "composite/preview.png", "composite/full.png"] {
+        let png = zip.read_by_name(name, usize::MAX).expect("entry");
+        let icc = photocraft_codecs::decode(&png).expect("png").icc.expect("an embedded profile");
+        assert_rgb_view_of_gray(&icc, &gray, name);
+    }
 }
 
 #[test]

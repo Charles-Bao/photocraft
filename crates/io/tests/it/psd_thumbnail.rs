@@ -152,6 +152,27 @@ fn the_document_profile_is_honoured() {
     assert!(near(mid, [0.735; 3], 0.03), "{mid:?}");
 }
 
+/// A gray document without a profile is in the working gray, the one a flat export embeds for it
+/// (#9325): its thumbnail is the one it gets once it is tagged with that gray, not the one it
+/// gets as sGray, which shows the same samples darker.
+#[test]
+fn an_untagged_gray_document_is_shown_in_the_gray_its_flat_export_embeds() {
+    let centre = |d: &Document| {
+        let (w, h, px) = thumbnail(&export(d, "x.psd", &ExportOptions::default()).unwrap().bytes).unwrap();
+        px[(h / 2 * w + w / 2) as usize]
+    };
+    let mut d = doc(ColorMode::Grayscale, SampleType::U8, 50, 50, [0.35, 0.35, 0.35, 1.0], 1.0);
+    assert!(d.icc_profile.is_none());
+    let untagged = centre(&d);
+    let flat = photocraft_codecs::decode(&export(&d, "x.png", &ExportOptions::default()).unwrap().bytes).unwrap();
+    d.icc_profile = Some(std::sync::Arc::new(flat.icc.expect("a flat export names the gray it is in")));
+    let tagged = centre(&d);
+    assert!(near(untagged, tagged, 0.01), "untagged {untagged:?}, tagged with its working gray {tagged:?}");
+    d.icc_profile = Some(std::sync::Arc::new(craft_cms::Builtin::SGray.profile().to_bytes().to_vec()));
+    let as_sgray = centre(&d);
+    assert!(!near(untagged, as_sgray, 0.04), "untagged {untagged:?} is shown as sGray {as_sgray:?}");
+}
+
 /// The thumbnail shows the document's spot inks over its composite, as the reference editor's
 /// does (psd-tools cmyk-alpha-spot.psd: its spot-only text is in the preview, not in the merged
 /// image).
