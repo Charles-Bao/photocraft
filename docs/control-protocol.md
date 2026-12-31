@@ -724,10 +724,11 @@ it for an sRGB display, relative colorimetric with black point compensation. A w
 document, a linear one (OpenEXR, Radiance HDR) and a Grayscale one in a dot gain space therefore
 preview as they look, not as their own numbers read in sRGB. The preview of an sRGB document is
 its own numbers, and CMYK and Lab composites are sRGB already. View settings (the monitor
-profile, Proof Colors, 32-bit preview options) do not apply. An automation session (`serve`,
-`mcp`) does not read a working space that is a profile file for a preview: it takes the built-in
-one. With a GPU renderer (`--gpu`), a full-size preview that needs the conversion is composed on
-the CPU, and `warnings` says so. Bridge previews are window screenshots, in the display's colours.
+profile, Proof Colors, 32-bit preview options) do not apply. With a GPU renderer (`--gpu`), a
+full-size preview that needs the conversion is composed on the CPU, which the reply's `warnings`
+says (MCP: a warning on standard error). If a profile cannot be converted, the preview keeps the
+document's numbers, with a warning in the same place. Bridge previews are window screenshots, in
+the display's colours.
 
 ## Transport limits
 

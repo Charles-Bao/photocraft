@@ -163,7 +163,7 @@ protocol messages. For `serve`, explicit credential flags require `--port` (or
   `hasVectorMask` for vector mask presence, and `vectorMaskEnabled` (`true`/`false` when
   present, `null` when absent). A disabled vector mask still has `hasVectorMask:true`.
 - `render_preview`: bounded PNG content; `index` and `max_side` (default 1024, maximum 2048).
-  The PNG holds the document's colours in sRGB and no profile
+  Headless, the PNG holds the document's colours in sRGB and no profile
   ([Preview colours](control-protocol.md#preview-colours)).
 - `ui_inspect` and `ui_screenshot`: live app state/window in bridge mode.
 

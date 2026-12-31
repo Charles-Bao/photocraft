@@ -252,7 +252,8 @@ pub fn save_bytes_with_renderer(
 /// Flattened document as PNG, scaled to fit `max_side` (0 = full size). The PNG carries no colour profile, so what
 /// reads it takes it as sRGB: a document in another profile (its embedded one, else the built-in working space of its
 /// mode) is converted to sRGB, as the canvas converts it for an sRGB display. View settings (the monitor profile,
-/// Proof Colors, 32-bit preview options) are not applied.
+/// Proof Colors, 32-bit preview options) are not applied. A preview that could not be converted keeps the document's
+/// values, which only [`render_png_with_warnings`] reports.
 pub fn render_png(doc: &Document, max_side: u32) -> Result<Vec<u8>, AutomationError> {
     render_png_with_renderer(doc, max_side, None)
 }
@@ -286,12 +287,14 @@ pub(crate) fn render_png_in(
     let full_size = photocraft_compose::thumbnail_size(doc, side.max(1)) == (doc.size.width, doc.size.height);
     let mut warnings = Vec::new();
     let unconverted = |e: craft_cms::CmsError| format!("preview keeps the document's colour values: they could not be converted to sRGB ({e})");
-    let to_srgb = srgb_transform(composite).unwrap_or_else(|e| {
+    let gray = photocraft_engine::color_cmds::mode_space(doc.mode) == craft_cms::ColorSpace::Gray;
+    let to_srgb = srgb_transform(composite, gray).unwrap_or_else(|e| {
         warnings.push(unconverted(e));
         None
     });
 
-    // The renderer returns the document's values as 8-bit, so it serves only a composite that needs no conversion.
+    // `export_preview_png_with_renderer` writes the renderer's bands as they are, in the document's values, so it
+    // serves only a composite that needs no conversion.
     if to_srgb.is_none()
         && full_size
         && let Some(r) = renderer.as_mut()
@@ -317,13 +320,24 @@ pub(crate) fn render_png_in(
         });
     }
 
-    let mut buf = photocraft_compose::thumbnail_buffer(doc, side.max(1));
-    if let Some(transform) = to_srgb
-        && let Err(e) = transform.apply(buf.px.as_flattened_mut(), 4)
-    {
-        warnings.push(unconverted(e));
-    }
-    let img = buf.to_rgba8();
+    let img = {
+        let mut buf = photocraft_compose::thumbnail_buffer(doc, side.max(1));
+        if let Some(transform) = to_srgb {
+            // A 32-bit document can hold samples that are not finite, and one of them would make the pixel's other
+            // channels NaN in the transform's matrix. NaN stays black, as it is without the conversion, and the rest
+            // is capped at the largest half float, as the canvas caps it, so a sample past white stays white.
+            for px in &mut buf.px {
+                for sample in &mut px[..3] {
+                    let v = *sample;
+                    *sample = if v.is_nan() { 0.0 } else { v.clamp(-65504.0, 65504.0) };
+                }
+            }
+            if let Err(e) = transform.apply(buf.px.as_flattened_mut(), 4) {
+                warnings.push(unconverted(e));
+            }
+        }
+        buf.to_rgba8()
+    };
     let image = photocraft_codecs::Image::from_u8(img.width, img.height, photocraft_codecs::ChannelLayout::Rgba, img.pixels)
         .map_err(|e| AutomationError::Other(e.to_string()))?;
     let png = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default()).map_err(|e| AutomationError::Other(e.to_string()))?;
@@ -331,11 +345,13 @@ pub(crate) fn render_png_in(
 }
 
 /// The transform from a composite described by `composite` to sRGB, with the canvas's intent and black point
-/// compensation; `None` when it holds sRGB colours already and stays as it is.
-fn srgb_transform(composite: &craft_cms::Profile) -> Result<Option<std::sync::Arc<craft_cms::Transform>>, craft_cms::CmsError> {
+/// compensation; `None` when it holds sRGB colours already and stays as it is. A `gray` composite has equal R, G and
+/// B, so it does when its curve is the sRGB one (sGray), whatever its view as RGB makes of other colours.
+fn srgb_transform(composite: &craft_cms::Profile, gray: bool) -> Result<Option<std::sync::Arc<craft_cms::Transform>>, craft_cms::CmsError> {
     use photocraft_engine::display_color::{DISPLAY_BPC, DISPLAY_INTENT};
     let srgb = craft_cms::Builtin::Srgb.profile();
-    if composite.same_colors(srgb) {
+    let sgray = if gray { craft_cms::Builtin::SGray.profile().gray_as_rgb() } else { None };
+    if composite.same_colors(sgray.as_ref().unwrap_or(srgb)) {
         return Ok(None);
     }
     let options = craft_cms::TransformOptions { intent: DISPLAY_INTENT, bpc: DISPLAY_BPC, ..Default::default() };
