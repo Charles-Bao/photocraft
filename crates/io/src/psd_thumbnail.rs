@@ -35,8 +35,9 @@ pub(crate) fn resource(doc: &Document) -> Result<ImageResource, IoError> {
         let t = Transform::new(&src, dst, Intent::RelativeColorimetric, true).map_err(|e| IoError::Unsupported(e.to_string()))?;
         // A 32-bit composite can hold infinite samples, and the transform's matrix turns a pixel
         // whose samples are all infinite into NaN (∞ − ∞), which `finite` then writes as black.
-        // Taken as the largest half float, where the canvas's texture caps a sample, a pixel past
-        // white stays white. Finite samples and NaN are left as they are.
+        // Taken as the largest half float with its sign (the canvas's texture caps a sample
+        // there from above), a pixel past white stays white. Finite samples and NaN are left as
+        // they are.
         for p in &mut buf.px {
             for c in &mut p[..3] {
                 if c.is_infinite() {
