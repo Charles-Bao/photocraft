@@ -249,10 +249,7 @@ pub fn save_bytes_with_renderer(
     Ok((result.bytes, result.warnings))
 }
 
-/// Flattened document as PNG, scaled to fit `max_side` (0 = full size). The PNG carries no colour profile, so what
-/// reads it takes it as sRGB: a document in another profile (its embedded one, else the built-in working space of its
-/// mode) is converted to sRGB, as the canvas converts it for an sRGB display. View settings (the monitor profile,
-/// Proof Colors, 32-bit preview options) are not applied.
+/// Flattened document as PNG, scaled to fit `max_side` (0 = full size).
 pub fn render_png(doc: &Document, max_side: u32) -> Result<Vec<u8>, AutomationError> {
     render_png_with_renderer(doc, max_side, None)
 }
@@ -270,74 +267,31 @@ pub fn render_png_with_renderer(doc: &Document, max_side: u32, mut renderer: Opt
 }
 
 /// [`render_png_with_renderer`] that returns the preview fallback warnings with the bytes.
-pub fn render_png_with_warnings(doc: &Document, max_side: u32, renderer: Option<&mut dyn BandRenderer>) -> Result<(Vec<u8>, Vec<String>), AutomationError> {
-    render_png_in(doc, &photocraft_engine::color_cmds::composite_profile(doc), max_side, renderer)
-}
-
-/// [`render_png_with_warnings`] of a document whose composite is described by `composite`: the profile the session
-/// shows it in, which for an untagged document follows Color Settings ([`crate::Headless::render_png`]).
-pub(crate) fn render_png_in(
-    doc: &Document,
-    composite: &craft_cms::Profile,
-    max_side: u32,
-    mut renderer: Option<&mut dyn BandRenderer>,
-) -> Result<(Vec<u8>, Vec<String>), AutomationError> {
+pub fn render_png_with_warnings(doc: &Document, max_side: u32, mut renderer: Option<&mut dyn BandRenderer>) -> Result<(Vec<u8>, Vec<String>), AutomationError> {
     let side = if max_side == 0 { doc.size.width.max(doc.size.height) } else { max_side };
-    let full_size = photocraft_compose::thumbnail_size(doc, side.max(1)) == (doc.size.width, doc.size.height);
+    let (target_w, target_h) = photocraft_compose::thumbnail_size(doc, side.max(1));
     let mut warnings = Vec::new();
-    let unconverted = |e: craft_cms::CmsError| format!("preview keeps the document's colour values: they could not be converted to sRGB ({e})");
-    let to_srgb = srgb_transform(composite).unwrap_or_else(|e| {
-        warnings.push(unconverted(e));
-        None
-    });
 
-    // The renderer returns the document's values as 8-bit, so it serves only a composite that needs no conversion.
-    if to_srgb.is_none()
-        && full_size
-        && let Some(r) = renderer.as_mut()
+    if let Some(r) = renderer.as_mut()
+        && (target_w, target_h) == (doc.size.width, doc.size.height)
     {
         // 8-bit RGBA whatever the document's depth, like the CPU preview path: a 16-bit
         // document's preview must not be twice as large as the one it previews.
         let res = photocraft_io::export_preview_png_with_renderer(doc, Some(&mut **r));
         match res {
-            Ok(res) => {
-                warnings.extend(res.warnings);
-                return Ok((res.bytes, warnings));
-            }
+            Ok(res) => return Ok((res.bytes, res.warnings)),
             Err(photocraft_io::IoError::Cancelled) => return Err(AutomationError::Other("rendering was cancelled".into())),
             Err(e) => return Err(e.into()),
         }
     }
 
     if renderer.is_some() {
-        warnings.push(if full_size {
-            "previews converted to sRGB use CPU compositor; GPU rendering applies to full-size previews of documents in sRGB".into()
-        } else {
-            "scaled previews and thumbnails use CPU compositor; GPU rendering applies to full-size previews".into()
-        });
+        warnings.push("scaled previews and thumbnails use CPU compositor; GPU rendering applies to full-size previews".into());
     }
 
-    let mut buf = photocraft_compose::thumbnail_buffer(doc, side.max(1));
-    if let Some(transform) = to_srgb
-        && let Err(e) = transform.apply(buf.px.as_flattened_mut(), 4)
-    {
-        warnings.push(unconverted(e));
-    }
-    let img = buf.to_rgba8();
+    let img = photocraft_compose::thumbnail(doc, side.max(1));
     let image = photocraft_codecs::Image::from_u8(img.width, img.height, photocraft_codecs::ChannelLayout::Rgba, img.pixels)
         .map_err(|e| AutomationError::Other(e.to_string()))?;
     let png = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default()).map_err(|e| AutomationError::Other(e.to_string()))?;
     Ok((png, warnings))
-}
-
-/// The transform from a composite described by `composite` to sRGB, with the canvas's intent and black point
-/// compensation; `None` when it holds sRGB colours already and stays as it is.
-fn srgb_transform(composite: &craft_cms::Profile) -> Result<Option<std::sync::Arc<craft_cms::Transform>>, craft_cms::CmsError> {
-    use photocraft_engine::display_color::{DISPLAY_BPC, DISPLAY_INTENT};
-    let srgb = craft_cms::Builtin::Srgb.profile();
-    if composite.same_colors(srgb) {
-        return Ok(None);
-    }
-    let options = craft_cms::TransformOptions { intent: DISPLAY_INTENT, bpc: DISPLAY_BPC, ..Default::default() };
-    craft_cms::cached(composite, srgb, options).map(Some)
 }
