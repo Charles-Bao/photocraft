@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use photocraft_automation::{Headless, files};
 use photocraft_codecs::{FidelityWarning, Format, from_extension};
@@ -23,6 +23,49 @@ use crate::{
 fn refuse_overwriting_input(in_place: bool, input: &Path, output: &Path) -> Result {
     if !in_place && photocraft_engine::file_cmds::same_file(input, output) {
         return Err(CliError::OutIsInput(output.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// The longest side of a `run --preview`, in pixels.
+const PREVIEW_SIDE: u32 = 1200;
+
+/// The files a `run` writes that must not be one of its input files: every `--out` unless `--in-place` allows it,
+/// and the `--preview`, which nothing allows.
+struct Protected<'a> {
+    outs: &'a [PathBuf],
+    preview: Option<&'a Path>,
+}
+
+impl<'a> Protected<'a> {
+    fn of(a: &'a RunArgs) -> Self {
+        Self { outs: if a.in_place { &[] } else { &a.out }, preview: a.preview.as_deref() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.outs.is_empty() && self.preview.is_none()
+    }
+
+    /// Refuses the input file `input` as one of these files.
+    fn refuse(&self, input: &Path) -> Result {
+        for out in self.outs {
+            refuse_overwriting_input(false, input, out)?;
+        }
+        match self.preview {
+            Some(preview) if photocraft_engine::file_cmds::same_file(input, preview) => Err(CliError::PreviewIsInput(preview.to_path_buf())),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Refuses a `run` that names one file as two of its outputs (`--out` or `--preview`), however each is spelt and
+/// before either exists: the later one would replace the earlier.
+fn refuse_one_file_twice(a: &RunArgs) -> Result {
+    let files: Vec<&Path> = a.out.iter().map(PathBuf::as_path).chain(a.preview.as_deref()).collect();
+    for (at, file) in files.iter().enumerate() {
+        if files[..at].iter().any(|earlier| photocraft_engine::file_cmds::same_destination(earlier, file)) {
+            return Err(CliError::OutputTwice(file.to_path_buf()));
+        }
     }
     Ok(())
 }
@@ -139,11 +182,11 @@ fn shorten(s: &str) -> String {
 /// Reported once by `run --gpu` when a step is `file.export.quickExport`.
 const QUICK_EXPORT_CPU_NOTE: &str = "file.export.quickExport runs on the CPU compositor; --gpu applies to --out and the export commands that take a renderer";
 
-fn check_photo_merge_files(id: &str, params: &mut Value, output: &Path) -> Result {
+fn check_photo_merge_files(id: &str, params: &mut Value, protected: &Protected) -> Result {
     let from_folder = !photo_cmds::uses_open_documents(params) && params.get("paths").or_else(|| params.get("input")).is_some_and(Value::is_string);
     let inputs = photo_cmds::input_files(params).map_err(|source| CliError::Command { id: id.to_owned(), source: source.into() })?;
     for input in &inputs {
-        refuse_overwriting_input(false, Path::new(input), output)?;
+        protected.refuse(Path::new(input))?;
     }
     if from_folder {
         // Keep the ordered list we checked if the folder gains files before the merge runs.
@@ -168,29 +211,26 @@ pub(crate) fn run_cmds(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     if a.new.is_none() && a.file.is_none() && !cmds.first().is_some_and(|(id, _)| is_photo_merge(id)) {
         return Err(RunSourceRequired.into());
     }
+    refuse_one_file_twice(a)?;
+    let protected = Protected::of(a);
     if let Some(new) = &a.new {
         h.command_run("file.new", new.clone()).map_err(CliError::New)?;
     } else if let Some(file) = &a.file {
         // Refused before the file is read or any command runs.
-        if let Some(out) = &a.out {
-            refuse_overwriting_input(a.in_place, file, out)?;
-        }
+        protected.refuse(file)?;
         let o = h.open_with_approval(file, a.approve_high_memory)?;
         let ws: Vec<String> = serde_json::from_value(o["warnings"].clone()).unwrap_or_default();
         warn_all(err, &ws);
         reported_fonts.extend(ws);
     }
     for (id, mut params) in cmds {
-        if let Some(output) = a.out.as_deref()
-            && !a.in_place
-            && is_photo_merge(&id)
-        {
+        if !protected.is_empty() && is_photo_merge(&id) {
             if photo_cmds::uses_open_documents(&params) {
                 for input in h.session.documents().iter().filter_map(|doc| doc.path.as_deref()) {
-                    refuse_overwriting_input(false, Path::new(input), output)?;
+                    protected.refuse(Path::new(input))?;
                 }
             }
-            check_photo_merge_files(&id, &mut params, output)?;
+            check_photo_merge_files(&id, &mut params, &protected)?;
         }
         // A step that is a silent no-op in action playback (Deselect with nothing selected, an Arrange that cannot move the layer) is one in a script too (#8802).
         if photocraft_engine::actions_cmds::noop_step(&h.session, &id, &params) {
@@ -238,22 +278,51 @@ pub(crate) fn run_cmds(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) ->
     let remaining: Vec<String> =
         h.session.active().map(|st| missing_font_warnings(&st.doc)).unwrap_or_default().into_iter().filter(|w| reported_fonts.insert(w.clone())).collect();
     warn_all(err, &remaining);
-    if let Some(o) = a.out.as_deref() {
+    // Every file is made before the first is written, so that all of them are written or none: the preview is
+    // drawn here, and `save_all` encodes each output before it writes any.
+    let preview = match &a.preview {
+        Some(path) => Some(h.render_png(None, PREVIEW_SIDE).map_err(|source| CliError::Preview { path: path.as_path().into(), source })?),
+        None => None,
+    };
+    if !a.out.is_empty() {
+        // `parse` takes a --format with one --out only.
         let format = a.export.format.as_deref();
-        let saved = h.save(None, Some(o), format, &opts);
+        let targets: Vec<(&Path, Option<&str>)> = a.out.iter().map(|o| (o.as_path(), format)).collect();
+        let saved = h.save_all(None, &targets, &opts);
         // Report GPU diagnostics even when the export fails: the fallback reason is queued
         // during the failed export and would otherwise be lost on the error path.
         let failed_diags: Vec<String> = h.drain_diagnostics().into_iter().filter(|w| reported_fonts.insert(w.clone())).collect();
         warn_all(err, &failed_diags);
-        let r = saved?;
-        let mut ws: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap_or_default();
-        // Choosing JPEG already implies lossy compression. Keep specific export losses.
-        let selected = format.or_else(|| o.extension().and_then(|ext| ext.to_str())).and_then(from_extension);
-        if selected == Some(Format::Jpeg) {
-            let notice = FidelityWarning::LossyCompression.to_string();
-            ws.retain(|w| w != &notice);
+        // Among several outputs an error and a warning name their own; those of a single one read as before.
+        let several = a.out.len() > 1;
+        let saved = saved.map_err(|(at, source)| match a.out.get(at).filter(|_| several) {
+            Some(path) => CliError::Output { path: path.as_path().into(), source },
+            None => source.into(),
+        })?;
+        let mut of_outputs = Vec::new();
+        for (o, r) in a.out.iter().zip(saved) {
+            let mut ws: Vec<String> = serde_json::from_value(r["warnings"].clone()).unwrap_or_default();
+            // Choosing JPEG already implies lossy compression. Keep specific export losses.
+            let selected = format.or_else(|| o.extension().and_then(|ext| ext.to_str())).and_then(from_extension);
+            if selected == Some(Format::Jpeg) {
+                let notice = FidelityWarning::LossyCompression.to_string();
+                ws.retain(|w| w != &notice);
+            }
+            if several {
+                // Each file reports what it loses, also when another file loses the same, as `batch` does.
+                ws.retain(|w| !reported_fonts.contains(w));
+                for w in &ws {
+                    let _ = writeln!(err, "warning: --out {}: {w}", o.display());
+                }
+                of_outputs.extend(ws);
+            } else {
+                warn_dedup(err, &ws, &mut reported_fonts);
+            }
         }
-        warn_dedup(err, &ws, &mut reported_fonts);
+        reported_fonts.extend(of_outputs);
+    }
+    if let (Some(path), Some(png)) = (&a.preview, preview) {
+        h.write_render(path, &png).map_err(|source| CliError::Preview { path: path.as_path().into(), source })?;
     }
     let diags = h.drain_diagnostics();
     let diags: Vec<String> = diags.into_iter().filter(|w| reported_fonts.insert(w.clone())).collect();
@@ -271,9 +340,10 @@ mod photo_merge_input_tests {
         let selected = folder.path().join("selected.png");
         let output = folder.path().join("arrived.png");
         std::fs::write(&selected, b"existing image").unwrap();
+        let protected = Protected { outs: std::slice::from_ref(&output), preview: None };
         let folder_input = json!({"input": folder.path().to_str().unwrap()});
         let mut checked = folder_input.clone();
-        check_photo_merge_files("file.automate.photomerge", &mut checked, &output).unwrap();
+        check_photo_merge_files("file.automate.photomerge", &mut checked, &protected).unwrap();
 
         // A file can appear in the time between validation and running the command.
         std::fs::write(&output, b"new image").unwrap();
@@ -284,15 +354,15 @@ mod photo_merge_input_tests {
         assert_eq!(Path::new(&actual[0]), selected.as_path());
 
         let mut existing_output = folder_input.clone();
-        assert!(matches!(check_photo_merge_files("file.automate.photomerge", &mut existing_output, &output), Err(CliError::OutIsInput(_))));
+        assert!(matches!(check_photo_merge_files("file.automate.photomerge", &mut existing_output, &protected), Err(CliError::OutIsInput(_))));
         let mut open = json!({"useOpenDocuments": true, "paths": folder.path().to_str().unwrap()});
         let original = open.clone();
-        check_photo_merge_files("file.automate.photomerge", &mut open, &output).unwrap();
+        check_photo_merge_files("file.automate.photomerge", &mut open, &protected).unwrap();
         assert_eq!(open, original);
 
         let mut list = json!({"paths": [selected.to_str().unwrap()], "input": folder.path().to_str().unwrap()});
         let original = list.clone();
-        check_photo_merge_files("file.automate.mergeToHdrPro", &mut list, &output).unwrap();
+        check_photo_merge_files("file.automate.mergeToHdrPro", &mut list, &protected).unwrap();
         assert_eq!(list, original);
     }
 }

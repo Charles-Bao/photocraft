@@ -73,6 +73,25 @@ enum Admitted {
     Done(Value),
 }
 
+/// A save taken up to its write ([`Headless::stage_save`]).
+struct StagedSave {
+    /// The document's index, and the document as it is saved.
+    index: usize,
+    doc: std::sync::Arc<photocraft_doc::Document>,
+    target: PathBuf,
+    target_text: String,
+    format: Option<String>,
+    file: StagedFile,
+}
+
+/// The file of a [`StagedSave`].
+enum StagedFile {
+    /// A trusted local session writes the file itself.
+    Local(files::Staged),
+    /// Encoded for the session's write authority.
+    Encoded { bytes: Vec<u8>, warnings: Vec<String> },
+}
+
 impl Default for Headless {
     fn default() -> Self {
         untrusted(Filesystem::Denied)
@@ -541,6 +560,27 @@ impl Headless {
     /// Save (`.pcraft` or any export format by extension). With no path,
     /// saves to the document's own path.
     pub fn save(&mut self, index: Option<usize>, path: Option<&Path>, format: Option<&str>, opts: &ExportOptions) -> Result<Value, AutomationError> {
+        let staged = self.stage_save(index, path, format, opts)?;
+        self.commit_save(staged)
+    }
+
+    /// [`Self::save`] to each of `targets` (a path, and a format that overrides its extension), or to none of them:
+    /// every target is taken up to its write before the first is written, so one that is refused or does not encode
+    /// leaves all of them as they were (#27731). Each file is therefore the document as it is now, not as an earlier
+    /// target's save leaves it (a save names the document after its file). An error comes with the position of its
+    /// target. A write that fails, or that the session's write authority refuses, leaves the targets before it
+    /// written. The session ends as after a save to each target in turn.
+    pub fn save_all(&mut self, index: Option<usize>, targets: &[(&Path, Option<&str>)], opts: &ExportOptions) -> Result<Vec<Value>, (usize, AutomationError)> {
+        let mut staged = Vec::with_capacity(targets.len());
+        for (at, (path, format)) in targets.iter().enumerate() {
+            staged.push(self.stage_save(index, Some(path), *format, opts).map_err(|error| (at, error))?);
+        }
+        staged.into_iter().enumerate().map(|(at, save)| self.commit_save(save).map_err(|error| (at, error))).collect()
+    }
+
+    /// [`Self::save`] up to its write: the target is known and allowed and the file is encoded, except a trusted
+    /// local session's `.pcraft` ([`files::Staged`]).
+    fn stage_save(&mut self, index: Option<usize>, path: Option<&Path>, format: Option<&str>, opts: &ExportOptions) -> Result<StagedSave, AutomationError> {
         let i = self.doc_index(index)?;
         // The file keeps the Layer Mask Display Options the document shows, also inherited ones.
         self.session.own_mask_overlay(i);
@@ -579,25 +619,14 @@ impl Headless {
         // Headless edits and saves often run back to back, before the idle pool drains.
         // Free unused filter buffers before allocating the encoder's working set (#1637).
         photocraft_raster::scratch::release();
-        let mut warnings = match &self.filesystem {
+        let file = match &self.filesystem {
             Filesystem::Denied => {
                 return Err(AutomationError::PathNotAuthorized("automation filesystem access is not granted: write authority is absent".into()));
             }
             Filesystem::TrustedLocal => {
-                let writer = self.writers.entry(doc.id.0).or_default();
-                // Export warnings of a failed write stay in `pending_diagnostics`, whatever the
-                // renderer does with `push_diagnostic`.
-                files::save_with_renderer_keeping(
-                    &doc,
-                    &target,
-                    format,
-                    opts,
-                    Some(writer),
-                    self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer),
-                    &mut self.pending_diagnostics,
-                )?
+                StagedFile::Local(files::stage(&doc, &target, format, opts, self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer))?)
             }
-            Filesystem::Workspace(workspace) => {
+            Filesystem::Workspace(_) => {
                 // Only the target is granted: a linked smart object's stored path is document
                 // data, so PSD export writes that layer as pixels instead of embedding the file.
                 let opts = ExportOptions { read_linked_files: false, ..opts.clone() };
@@ -608,7 +637,31 @@ impl Headless {
                     &opts,
                     self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer),
                 )?;
-                if let Err(error) = workspace.write(target_text, &bytes) {
+                StagedFile::Encoded { bytes, warnings }
+            }
+        };
+        let target_text = target_text.to_owned();
+        Ok(StagedSave { index: i, doc, target, target_text, format: format.map(str::to_owned), file })
+    }
+
+    /// Writes a staged save and records it in the session, as [`Self::save`] ends.
+    fn commit_save(&mut self, staged: StagedSave) -> Result<Value, AutomationError> {
+        let StagedSave { index: i, doc, target, target_text, format, file } = staged;
+        let (target_text, format) = (target_text.as_str(), format.as_deref());
+        let mut warnings = match file {
+            StagedFile::Local(file) => {
+                let writer = self.writers.entry(doc.id.0).or_default();
+                // Export warnings of a failed write stay in `pending_diagnostics`, whatever the
+                // renderer does with `push_diagnostic`.
+                file.write(
+                    &target,
+                    Some(writer),
+                    self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer),
+                    &mut self.pending_diagnostics,
+                )?
+            }
+            StagedFile::Encoded { bytes, warnings } => {
+                if let Err(error) = self.write_render(&target, &bytes) {
                     // Keep the export diagnostics for the caller, as the local save path does:
                     // they are reported with the write error and by the next drain, even when the
                     // renderer's `push_diagnostic` is the default no-op.
@@ -647,9 +700,11 @@ impl Headless {
             })?;
         } else {
             // A copy over the document's own file (a flat export, or a file that drops part of the document) leaves the
-            // document as unsaved as it was, but Revert goes back to the canvas that was written.
-            let own = stored_path.as_deref() == Some(target_text)
-                || (matches!(&self.filesystem, Filesystem::TrustedLocal) && stored_path.as_deref().is_some_and(|own| file_cmds::same_file(target_text, own)))
+            // document as unsaved as it was, but Revert goes back to the canvas that was written. Its own file is the
+            // one it has now: among several targets, an earlier one may have become it.
+            let stored_path = self.session.documents()[i].path.as_deref();
+            let own = stored_path == Some(target_text)
+                || (matches!(&self.filesystem, Filesystem::TrustedLocal) && stored_path.is_some_and(|own| file_cmds::same_file(target_text, own)))
                 || self.sources.get(&doc.id.0).is_some_and(|source| self.replaces_source(target_text, source));
             if own {
                 let written = doc.canvas_state;

@@ -168,9 +168,32 @@ pub fn save_with_renderer_keeping(
     format_override: Option<&str>,
     opts: &ExportOptions,
     writer: Option<&mut PcraftWriter>,
-    renderer: Option<&mut dyn BandRenderer>,
+    mut renderer: Option<&mut dyn BandRenderer>,
     kept: &mut Vec<String>,
 ) -> Result<Vec<String>, AutomationError> {
+    let staged = stage(doc, path, format_override, opts, renderer.as_mut().map(|r| &mut **r as &mut dyn BandRenderer))?;
+    staged.write(path, writer, renderer, kept)
+}
+
+/// A local save taken up to its write by [`stage`]: whatever refuses it has passed, and every format but `.pcraft`
+/// is encoded. [`Staged::write`] writes it. Several files are staged before the first is written, so that all of
+/// them are written or none (#27731).
+pub(crate) enum Staged {
+    /// A `.pcraft` bundle under the name of its file, with its previews rendered. The writer encodes it as it
+    /// writes.
+    Native { named: Box<Document>, options: SaveOptions },
+    /// Any other format, encoded. `rendered`: a custom renderer drew it.
+    Encoded { bytes: Vec<u8>, warnings: Vec<String>, rendered: bool },
+}
+
+/// [`save_with_renderer_keeping`] up to its write.
+pub(crate) fn stage(
+    doc: &Document,
+    path: &Path,
+    format_override: Option<&str>,
+    opts: &ExportOptions,
+    renderer: Option<&mut dyn BandRenderer>,
+) -> Result<Staged, AutomationError> {
     let ext = format_override
         .map(|f| f.trim_start_matches('.').to_ascii_lowercase())
         .or_else(|| path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()))
@@ -181,30 +204,50 @@ pub fn save_with_renderer_keeping(
         if let Some(name) = path.file_name() {
             named.name = name.to_string_lossy().into_owned();
         }
-        let mut local = PcraftWriter::new();
-        let w = writer.unwrap_or(&mut local);
-        w.save_path(&named, path, &native_options(&named, opts)?)?;
-        let mut warnings = Vec::new();
-        if let Some(r) = renderer {
-            warnings.push("native .pcraft format uses CPU compositor for previews".into());
-            warnings.extend(r.drain_diagnostics());
+        let options = native_options(&named, opts)?;
+        return Ok(Staged::Native { named: Box::new(named), options });
+    }
+    let rendered = renderer.is_some();
+    let r = photocraft_io::export_with_renderer(doc, &ext, opts, &photocraft_raster::Interrupt::NONE, renderer)?;
+    Ok(Staged::Encoded { bytes: r.bytes, warnings: r.warnings, rendered })
+}
+
+impl Staged {
+    /// Writes the file to `path` and returns its warnings. `writer` makes repeated `.pcraft` saves incremental;
+    /// `kept` gets the export warnings of an encode by a custom renderer whose write then failed.
+    pub(crate) fn write(
+        self,
+        path: &Path,
+        writer: Option<&mut PcraftWriter>,
+        renderer: Option<&mut dyn BandRenderer>,
+        kept: &mut Vec<String>,
+    ) -> Result<Vec<String>, AutomationError> {
+        match self {
+            Staged::Native { named, options } => {
+                let mut local = PcraftWriter::new();
+                let w = writer.unwrap_or(&mut local);
+                w.save_path(&named, path, &options)?;
+                let mut warnings = Vec::new();
+                if let Some(r) = renderer {
+                    warnings.push("native .pcraft format uses CPU compositor for previews".into());
+                    warnings.extend(r.drain_diagnostics());
+                }
+                Ok(warnings)
+            }
+            Staged::Encoded { bytes, warnings, rendered } => {
+                // Crash-safe: a failed write never destroys the previous file.
+                if let Err(e) = photocraft_format::atomic_write(path, &bytes) {
+                    if rendered {
+                        // Encoding drained the renderer's diagnostics into the warnings; hand them to the
+                        // caller so it can still report the adapter or fallback reason alongside the write error.
+                        kept.extend(kept_after_failed_write(warnings));
+                    }
+                    return Err(AutomationError::Io(e.to_string()));
+                }
+                Ok(warnings)
+            }
         }
-        return Ok(warnings);
     }
-    let Some(renderer) = renderer else {
-        let r = photocraft_io::export_with_renderer(doc, &ext, opts, &photocraft_raster::Interrupt::NONE, None)?;
-        // Crash-safe: a failed write never destroys the previous file.
-        photocraft_format::atomic_write(path, &r.bytes).map_err(|e| AutomationError::Io(e.to_string()))?;
-        return Ok(r.warnings);
-    };
-    let r = photocraft_io::export_with_renderer(doc, &ext, opts, &photocraft_raster::Interrupt::NONE, Some(&mut *renderer))?;
-    if let Err(e) = photocraft_format::atomic_write(path, &r.bytes) {
-        // Encoding drained the renderer's diagnostics into `r.warnings`; hand them to the
-        // caller so it can still report the adapter or fallback reason alongside the write error.
-        kept.extend(kept_after_failed_write(r.warnings));
-        return Err(AutomationError::Io(e.to_string()));
-    }
-    Ok(r.warnings)
 }
 
 /// The export warnings of an encode whose write then failed that are still worth reporting: the renderer's

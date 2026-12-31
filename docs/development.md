@@ -343,6 +343,7 @@ cargo run -p photocraft-cli -- run in.png --cmd layer.new.layer --params '{"name
                                           --cmd filter.blur.gaussianBlur --params '{"radius":3}' --out out.psd
 cargo run -p photocraft-cli -- run --new '{"width":800,"height":600}' --cmd document.inspect
 cargo run -p photocraft-cli -- run in.psd --commands steps.json --out out.psd   # steps from a file (- reads standard input)
+cargo run -p photocraft-cli -- run in.psd --cmd layer.new.layer --out out.pcraft --out out.png --preview look.png   # one run, several files
 cargo run -p photocraft-cli -- batch --actions actions.json --in photos/ --out done/ --format jpg
 cargo run -p photocraft-cli -- commands                                  # command groups and their most used ids
 cargo run -p photocraft-cli -- commands shape                            # the ids of one group
@@ -352,6 +353,8 @@ cargo run -p photocraft-cli --example man-and-completions -- out/       # man pa
 ```
 
 `run --commands FILE` reads the steps from a file, or from standard input with `-`, so a long run isn't bound by the command-line length (Windows stops at 32,767 characters). The file is a JSON array of steps or JSON Lines, one step per line; each step is `{"command": ID, "params": {…}}`, `[ID, params]` or a bare ID, as `batch --actions` reads them, except that a file whose only line is `[ID, params]` is that one step (to run a bare ID and then a step object, put them on separate lines or in a multi-line array). The steps run where `--commands` stands among the `--cmd` flags, and an error names the entry or line, and a file with no steps is an error. The file may hold up to 64 MiB and 100,000 steps. With no `<FILE>` or `--new`, its first step must be Photomerge or Merge to HDR Pro, as for `--cmd`. `--control` reads its own script and refuses `--commands`.
+
+`run` takes `--out` more than once and writes each file in the format of its extension, from the same document and with the same format options: `--quality` reaches the JPEG and WebP files, and a format without such an option ignores it. `--format` names one format, so it is refused with more than one `--out`. `--preview FILE.png` also writes a PNG of the result with its longest side at most 1,200 px (a smaller result keeps its size), drawn as `doc.render` of `serve` draws it. All of these files are written or none. Each is checked against the input files before anything is opened: an `--out` may be one with `--in-place`, the preview never. Two of them can't be the same file. And every one is encoded before the first is written, so a file that is refused leaves the others unwritten, and the error names it (`--out a.xcf: …`), as a warning names the file it is about (`warning: --out a.jpg: …`). A write that fails after that (a read-only file, a full disk) leaves the files written before it.
 
 `commands` alone prints a short overview; `--all` lists every command with its label and menu. `commands <ID> --json` returns one registry entry as an object. `commands --json`, and `--json` with a group or several IDs, return an array. `--filter` searches all commands, with or without `--json`, and cannot be combined with IDs or groups.
 
