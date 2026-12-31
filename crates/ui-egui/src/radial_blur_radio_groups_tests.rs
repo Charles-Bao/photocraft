@@ -69,7 +69,7 @@ fn selected(h: &H) -> Vec<&'static str> {
     LABELS.into_iter().filter(|label| h.get_by_role_and_label(Role::RadioButton, label).accesskit_node().toggled() == Some(Toggled::True)).collect()
 }
 
-/// The button that has the keyboard focus.
+/// The radio button that has the keyboard focus, if one of the five has it.
 fn focused(h: &H) -> Option<&'static str> {
     LABELS.into_iter().find(|label| h.get_by_role_and_label(Role::RadioButton, label).is_focused())
 }
@@ -188,7 +188,7 @@ fn ui_dialog_set_takes_the_commands_values_and_ok_remembers_them() {
 fn the_keyboard_alone_reaches_both_groups_and_chooses_in_each() {
     let mut h = app();
     open_dialog(&mut h);
-    assert_eq!(focused(&h), None, "the dialog opens with the focus on no button");
+    assert_eq!(focused(&h), None, "the dialog opens with the focus on no radio button");
     for _ in 0..20 {
         h.key_press(Key::Tab);
         h.run_steps(2);
