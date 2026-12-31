@@ -1947,6 +1947,14 @@ fn page_to_srgb(one: &Document, px: &mut [[f32; 4]], cmd: &str) -> Result<()> {
     }
     let transform =
         craft_cms::cached(&source, srgb, craft_cms::TransformOptions::default()).map_err(|e| bad(cmd, format!("cannot convert the page to sRGB: {e}")))?;
+    // A 32-bit page can hold samples that are not finite, and one of them turns the whole pixel NaN in the transform's
+    // matrix, which the clamp below writes as black. Capped at the largest half float, as the canvas caps what it shows,
+    // a sample past white stays white.
+    for p in px.iter_mut() {
+        for v in &mut p[..3] {
+            *v = if v.is_nan() { 0.0 } else { v.clamp(-65504.0, 65504.0) };
+        }
+    }
     transform.apply(px.as_flattened_mut(), 4).map_err(|e| bad(cmd, format!("cannot convert the page to sRGB: {e}")))?;
     for p in px.iter_mut() {
         for v in &mut p[..3] {

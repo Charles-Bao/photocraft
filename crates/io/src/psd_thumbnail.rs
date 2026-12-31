@@ -33,6 +33,15 @@ pub(crate) fn resource(doc: &Document) -> Result<ImageResource, IoError> {
     let dst = Builtin::Srgb.profile();
     if !src.same_colors(dst) {
         let t = Transform::new(&src, dst, Intent::RelativeColorimetric, true).map_err(|e| IoError::Unsupported(e.to_string()))?;
+        // A 32-bit composite can hold samples that are not finite, and one of them turns the
+        // whole pixel NaN in the transform's matrix, which `finite` then writes as black. Capped
+        // at the largest half float, as the canvas caps what it shows, a sample past white
+        // stays white.
+        for p in &mut buf.px {
+            for c in &mut p[..3] {
+                *c = if c.is_nan() { 0.0 } else { c.clamp(-65504.0, 65504.0) };
+            }
+        }
         t.apply(buf.px.as_flattened_mut(), 4).map_err(|e| IoError::Unsupported(e.to_string()))?;
     }
     let mut rgb = Vec::with_capacity(buf.px.len() * 3);

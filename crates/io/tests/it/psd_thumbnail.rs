@@ -177,3 +177,24 @@ fn spot_inks_print_in_the_thumbnail() {
         }
     }
 }
+
+/// A 32-bit document can hold samples that are not finite. `+inf` is past white: its thumbnail
+/// is white when the document's profile has the composite converted to sRGB too, as it is for a
+/// finite sample past white there, and for the same sample in a document that needs no
+/// conversion.
+#[test]
+fn an_infinite_sample_stays_white_in_a_converted_thumbnail() {
+    let centre = |sample: f32, profile: Option<craft_cms::Builtin>| {
+        let mut d = doc(ColorMode::Rgb, SampleType::F32, 50, 50, [sample, sample, sample, 1.0], 1.0);
+        d.icc_profile = profile.map(|p| std::sync::Arc::new(p.profile().to_bytes().to_vec()));
+        let (w, h, px) = thumbnail(&export(&d, "x.psd", &ExportOptions::default()).unwrap().bytes).unwrap();
+        px[(h / 2 * w + w / 2) as usize]
+    };
+    let unconverted = centre(f32::INFINITY, None);
+    for (name, profile) in [("ACEScg", craft_cms::Builtin::AcesCg), ("Display P3", craft_cms::Builtin::DisplayP3)] {
+        let infinite = centre(f32::INFINITY, Some(profile));
+        let past_white = centre(4.0, Some(profile));
+        assert!(near(infinite, past_white, 0.02), "{name}: +inf reads {infinite:?}, 4.0 reads {past_white:?}");
+        assert!(near(infinite, unconverted, 0.02), "{name}: +inf reads {infinite:?}, without a conversion {unconverted:?}");
+    }
+}
