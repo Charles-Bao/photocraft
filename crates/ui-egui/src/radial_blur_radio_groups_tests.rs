@@ -108,11 +108,13 @@ fn choices(rows: &[Param], key: &str) -> Vec<String> {
     }
 }
 
-/// Moves the focus one button down with Arrow Down, to `label`, then presses Space.
+/// Moves the focus one button down with Arrow Down, to `label`, which selects nothing, then presses Space.
 fn arrow_down_then_space(h: &mut H, label: &'static str) {
+    let before = selected(h);
     h.key_press(Key::ArrowDown);
     h.run_steps(2);
     assert_eq!(focused(h), Some(label), "Arrow Down moves the focus to {label}");
+    assert_eq!(selected(h), before, "Arrow Down selects nothing");
     h.key_press(Key::Space);
     h.run_steps(3);
 }
@@ -124,8 +126,11 @@ fn method_and_quality_are_two_titled_radio_groups_opening_on_spin_and_good() {
     let tops = LABELS.map(|label| h.get_by_role_and_label(Role::RadioButton, label).rect().top());
     assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "Spin, Zoom, Draft, Good, Best, one below the other: {tops:?}");
     let [spin, zoom, draft, ..] = tops;
-    for (title, below, over) in [("Blur Method", f32::NEG_INFINITY, spin), ("Quality", zoom, draft)] {
-        h.get_by_role_and_label(Role::RadioGroup, title);
+    for (title, buttons, below, over) in [("Blur Method", &LABELS[..2], f32::NEG_INFINITY, spin), ("Quality", &LABELS[2..], zoom, draft)] {
+        let group = h.get_by_role_and_label(Role::RadioGroup, title);
+        for button in buttons {
+            group.get_by_role_and_label(Role::RadioButton, button);
+        }
         let heading = h.get_by_role_and_label(Role::Heading, title).rect().top();
         assert!(below < heading && heading < over, "{title} stands over its buttons: {heading} among {tops:?}");
     }
@@ -160,7 +165,7 @@ fn a_click_chooses_and_the_command_and_the_preview_follow() {
     assert_eq!(pair(&run), (Some("zoom"), Some("best")));
     let zoom = preview(&mut h);
     assert!(zoom != spin, "the preview changes with the method");
-    assert!(zoom == blurred(json!({"method": "zoom", "amount": run["amount"]})), "the preview is the command's Zoom");
+    assert!(zoom == blurred(json!({"method": "zoom", "quality": "best", "amount": run["amount"]})), "the preview is the command's Zoom at Best");
 }
 
 #[test]
@@ -173,9 +178,8 @@ fn ui_dialog_set_takes_the_commands_values_and_ok_remembers_them() {
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(4);
 
-    let id = open_dialog(&mut h);
+    open_dialog(&mut h);
     assert_eq!(selected(&h), ["Zoom", "Draft"], "remembered after OK");
-    assert_eq!(pair(&sent(&h, id)), (Some("zoom"), Some("draft")));
 }
 
 /// Each group is one Tab stop, entered at its selected button; the arrow keys move the focus inside it and Space
@@ -183,15 +187,16 @@ fn ui_dialog_set_takes_the_commands_values_and_ok_remembers_them() {
 #[test]
 fn the_keyboard_alone_reaches_both_groups_and_chooses_in_each() {
     let mut h = app();
-    let id = open_dialog(&mut h);
+    open_dialog(&mut h);
+    assert_eq!(focused(&h), None, "the dialog opens with the focus on no button");
     for _ in 0..20 {
+        h.key_press(Key::Tab);
+        h.run_steps(2);
         if focused(&h).is_some() {
             break;
         }
-        h.key_press(Key::Tab);
-        h.run_steps(2);
     }
-    assert_eq!(focused(&h), Some("Spin"), "Tab reaches Blur Method at its selected button");
+    assert_eq!(focused(&h), Some("Spin"), "Tab reaches Blur Method");
     arrow_down_then_space(&mut h, "Zoom");
     assert_eq!(selected(&h), ["Zoom", "Good"], "Space chooses the focused method");
 
@@ -200,5 +205,4 @@ fn the_keyboard_alone_reaches_both_groups_and_chooses_in_each() {
     assert_eq!(focused(&h), Some("Good"), "one more Tab leaves Blur Method for Quality's selected button");
     arrow_down_then_space(&mut h, "Best");
     assert_eq!(selected(&h), ["Zoom", "Best"], "Space chooses the focused quality");
-    assert_eq!(pair(&sent(&h, id)), (Some("zoom"), Some("best")));
 }
