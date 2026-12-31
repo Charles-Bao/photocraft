@@ -46,12 +46,11 @@ jobs:
       - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
         with:
           tool: cargo-nextest@0.9.150
-      - name: Tests (default features)
-        run: cargo nextest run -p photocraft-automation --locked --profile ci
-      - name: Doc tests
-        if: ${{ !cancelled() }}
-        run: cargo test --doc -p photocraft-automation --locked
-      - name: Tests (gpu feature, on lavapipe)
+      # The check AGENTS.md lists for a changed crate: unit, integration and doc tests.
+      - name: cargo test -p photocraft-automation
+        run: cargo test -p photocraft-automation --locked
+      # As upstream's gate builds the crate (the CLI turns the gpu feature on), one process per test.
+      - name: Tests with the gpu feature, on lavapipe
         if: ${{ !cancelled() }}
         run: |
           icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
@@ -135,3 +134,13 @@ jobs:
         run: |
           icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
           WGPU_BACKEND=vulkan VK_ICD_FILENAMES="$icds" python3 .github/fork-verify/repro.py ./target/debug/photocraft-cli --gpu | tee -a "$GITHUB_STEP_SUMMARY"
+      # The CLI is not a changed crate; its tests drive `doc.render` through the binary.
+      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+        if: ${{ !cancelled() }}
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: photocraft-cli tests (on lavapipe)
+        if: ${{ !cancelled() }}
+        run: |
+          icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
+          WGPU_BACKEND=vulkan VK_ICD_FILENAMES="$icds" cargo nextest run -p photocraft-cli --locked --profile ci

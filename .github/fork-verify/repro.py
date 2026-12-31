@@ -21,13 +21,16 @@ import tempfile
 import zlib
 
 CASES = [
-    # name, doc.new params, convert-to-profile id
-    ("RGB 16-bit gray #5a5a5a, sRGB -> ProPhoto RGB", {"depth": 16, "background": "#5a5a5a", "profile": "srgb"}, "prophoto-compat"),
-    ("RGB 16-bit red #c82b2a, sRGB -> ProPhoto RGB", {"depth": 16, "background": "#c82b2a", "profile": "srgb"}, "prophoto-compat"),
-    ("RGB 8-bit red #c82b2a, sRGB -> Adobe RGB", {"depth": 8, "background": "#c82b2a", "profile": "srgb"}, "adobe-rgb-compat"),
-    ("Grayscale 8-bit #5a5a5a, untagged -> sGray", {"mode": "gray", "background": "#5a5a5a"}, "sgray"),
-    ("RGB 32-bit gray #5a5a5a, sRGB -> linear sRGB", {"depth": 32, "background": "#5a5a5a", "profile": "srgb"}, "linear-srgb"),
-    ("RGB 8-bit gray #5a5a5a, sRGB -> sRGB (control)", {"depth": 8, "background": "#5a5a5a", "profile": "srgb"}, "srgb"),
+    # name, doc.new params, convert-to-profile id, optional file the new document is saved to and reopened from first
+    ("RGB 16-bit gray #5a5a5a, sRGB -> ProPhoto RGB", {"depth": 16, "background": "#5a5a5a", "profile": "srgb"}, "prophoto-compat", None),
+    ("RGB 16-bit red #c82b2a, sRGB -> ProPhoto RGB", {"depth": 16, "background": "#c82b2a", "profile": "srgb"}, "prophoto-compat", None),
+    ("RGB 8-bit red #c82b2a, sRGB -> Display P3", {"depth": 8, "background": "#c82b2a", "profile": "srgb"}, "display-p3", None),
+    ("RGB 8-bit red #c82b2a, sRGB -> Adobe RGB", {"depth": 8, "background": "#c82b2a", "profile": "srgb"}, "adobe-rgb-compat", None),
+    ("Grayscale 8-bit #5a5a5a, untagged -> sGray", {"mode": "grayscale", "background": "#5a5a5a"}, "sgray", None),
+    ("RGB 32-bit gray #5a5a5a, sRGB -> linear sRGB", {"depth": 32, "background": "#5a5a5a", "profile": "srgb"}, "linear-srgb", None),
+    ("OpenEXR file of a 32-bit gray #5a5a5a, as opened -> sRGB", {"depth": 32, "background": "#5a5a5a", "profile": "srgb"}, "srgb", "gray.exr"),
+    ("Radiance HDR file of a 32-bit gray #5a5a5a, as opened -> sRGB", {"depth": 32, "background": "#5a5a5a", "profile": "srgb"}, "srgb", "gray.hdr"),
+    ("RGB 8-bit gray #5a5a5a, sRGB -> sRGB (control)", {"depth": 8, "background": "#5a5a5a", "profile": "srgb"}, "srgb", None),
 ]
 
 
@@ -117,8 +120,12 @@ def main():
     with tempfile.TemporaryDirectory() as root:
         serve = Serve(args[0], root, gpu)
         try:
-            for name, new, profile in CASES:
+            for name, new, profile, file in CASES:
                 serve.call("doc.new", {"width": 64, "height": 64, **new})
+                if file:
+                    serve.call("doc.save", {"path": file})
+                    serve.call("doc.close")
+                    serve.call("doc.open", {"path": file})
                 results = []
                 for stage in ("before", "after"):
                     if stage == "after":
