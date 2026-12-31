@@ -337,7 +337,9 @@ impl Headless {
             };
             let was_error = r.is_err();
             if was_error {
-                left_by_failed_steps.extend(self.drain_diagnostics());
+                // Guarded as `respond` guards its own drain: a renderer whose diagnostics panic
+                // must not cost the batch its reply.
+                left_by_failed_steps.extend(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain_diagnostics())).unwrap_or_default());
             }
             let result = match r {
                 Ok(v) => json!({"ok": true, "result": v}),
@@ -360,7 +362,7 @@ impl Headless {
                 }
             }
         }
-        // Reported with the batch, as before.
+        // Queued again for the caller, who reports them with the batch.
         self.requeue_diagnostics(left_by_failed_steps);
         Ok(json!({"completed": results.len() - failed, "failed": failed, "results": results}))
     }
