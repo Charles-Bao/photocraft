@@ -33,13 +33,15 @@ pub(crate) fn resource(doc: &Document) -> Result<ImageResource, IoError> {
     let dst = Builtin::Srgb.profile();
     if !src.same_colors(dst) {
         let t = Transform::new(&src, dst, Intent::RelativeColorimetric, true).map_err(|e| IoError::Unsupported(e.to_string()))?;
-        // A 32-bit composite can hold samples that are not finite, and one of them turns the
-        // whole pixel NaN in the transform's matrix, which `finite` then writes as black. Capped
-        // at the largest half float, as the canvas caps what it shows, a sample past white
-        // stays white.
+        // A 32-bit composite can hold infinite samples, and the transform's matrix turns a pixel
+        // whose samples are all infinite into NaN (∞ − ∞), which `finite` then writes as black.
+        // Taken as the largest half float, where the canvas's texture caps a sample, a pixel past
+        // white stays white. Finite samples and NaN are left as they are.
         for p in &mut buf.px {
             for c in &mut p[..3] {
-                *c = if c.is_nan() { 0.0 } else { c.clamp(-65504.0, 65504.0) };
+                if c.is_infinite() {
+                    *c = 65504.0f32.copysign(*c);
+                }
             }
         }
         t.apply(buf.px.as_flattened_mut(), 4).map_err(|e| IoError::Unsupported(e.to_string()))?;
