@@ -162,7 +162,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo xtask wasm
   corpus:
-    name: test-corpus io
+    name: test-corpus io, engine-vector, engine
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -178,4 +178,4 @@ jobs:
           cache-on-failure: "true"
           cache-workspace-crates: "true"
       - name: cargo xtask test-corpus
-        run: cargo xtask test-corpus -p io
+        run: cargo xtask test-corpus -p io -p engine-vector -p engine
