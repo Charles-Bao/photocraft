@@ -37,14 +37,30 @@ jobs:
           persist-credentials: false
       - name: Prepare the runner
         run: bash .github/fork-verify/setup.sh
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      - name: Export craft-fonts environment
+        run: |
+          echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
+          echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: storytold/craft-common-actions/actions/add-swap@main
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-ui-egui
           cache-on-failure: "true"
           cache-workspace-crates: "true"
-      - name: cargo test -p photocraft-ui-egui
-        run: cargo test -p photocraft-ui-egui --locked 
+      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: cargo nextest run -p photocraft-ui-egui
+        run: cargo nextest run -p photocraft-ui-egui --locked --profile ci 
+      - name: Doc tests of photocraft-ui-egui
+        if: ${{ !cancelled() }}
+        run: cargo test --doc -p photocraft-ui-egui --locked
   clippy-ui-egui:
     name: clippy photocraft-ui-egui
     runs-on: ubuntu-24.04
@@ -55,6 +71,16 @@ jobs:
           persist-credentials: false
       - name: Prepare the runner
         run: bash .github/fork-verify/setup.sh
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      - name: Export craft-fonts environment
+        run: |
+          echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
+          echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: storytold/craft-common-actions/actions/add-swap@main
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -73,6 +99,16 @@ jobs:
           persist-credentials: false
       - name: Prepare the runner
         run: bash .github/fork-verify/setup.sh
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      - name: Export craft-fonts environment
+        run: |
+          echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts" >> "$GITHUB_ENV"
+          echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - uses: storytold/craft-common-actions/actions/add-swap@main
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

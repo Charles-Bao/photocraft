@@ -11,8 +11,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use crate::PhotocraftApp;
+use crate::control::{ControlRequest, Reply, handle};
 use crate::dialogs::filter_dialog::{command_params, open, params};
-use crate::new_layer_ui::testing::set;
 
 type H = Harness<'static, Box<PhotocraftApp>>;
 
@@ -20,11 +20,25 @@ const COMMAND: &str = "filter.blur.radialBlur";
 /// The buttons from the top: the two of Blur Method, then the three of Quality.
 const LABELS: [&str; 5] = ["Spin", "Zoom", "Draft", "Good", "Best"];
 
-/// The dialogs alone over a small document, so no tool or menu shares a name with a button.
+/// A 48 × 32 document with a red square, so that Spin and Zoom give different pixels. The qualities differ only in how
+/// finely long paths are sampled, which a picture this small does not show.
+fn session() -> photocraft_engine::Session {
+    let mut s = photocraft_engine::Session::new();
+    s.execute("file.new", json!({"width": 48, "height": 32, "background": "white"})).unwrap();
+    s.edit("square", |doc, active| {
+        let fmt = doc.pixel_format();
+        let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+        surf.fill_rect(photocraft_geom::Rect::new(30, 4, 40, 14), &photocraft_raster::from_rgba(&fmt, [1.0, 0.0, 0.0, 1.0]));
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// The dialogs alone over that document, so no tool or menu shares a name with a button.
 fn app() -> H {
-    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let mut app = PhotocraftApp::new(session(), crate::Services::default());
     app.background_jobs = false;
-    app.run("file.new", json!({"width": 48, "height": 32, "background": "white"})).unwrap();
     let mut h = Harness::builder()
         .with_context(app.ctx().clone())
         .with_size(vec2(1000.0, 900.0))
@@ -41,61 +55,64 @@ fn open_dialog(h: &mut H) -> DialogId {
     id
 }
 
+/// Sets a field of the open dialog with a `ui.dialog.set` request.
+fn set(h: &mut H, id: DialogId, field: &str, value: &str) {
+    let ctx = h.ctx.clone();
+    let (request, _reply) = ControlRequest::new("ui.dialog.set", json!({"dialog": id, "field": field, "value": value}));
+    let Reply::Done(reply) = handle(h.state_mut(), &ctx, &request) else { panic!("ui.dialog.set answers at once") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    h.run_steps(3);
+}
+
 /// The selected buttons, from the top.
 fn selected(h: &H) -> Vec<&'static str> {
     LABELS.into_iter().filter(|label| h.get_by_role_and_label(Role::RadioButton, label).accesskit_node().toggled() == Some(Toggled::True)).collect()
 }
 
-/// The button among `labels` that has the keyboard focus.
-fn focused(h: &H, labels: &[&'static str]) -> Option<&'static str> {
-    labels.iter().copied().find(|label| h.get_by_role_and_label(Role::RadioButton, label).is_focused())
+/// The button that has the keyboard focus.
+fn focused(h: &H) -> Option<&'static str> {
+    LABELS.into_iter().find(|label| h.get_by_role_and_label(Role::RadioButton, label).is_focused())
 }
 
-/// The method and quality OK would run the command with.
-fn sent(h: &H, id: DialogId) -> (Option<String>, Option<String>) {
+/// The parameters OK would run the command with.
+fn sent(h: &H, id: DialogId) -> Value {
     let dialog = h.state().framework.dialogs.get_by_id::<HostedParamDialog>(id).expect("the dialog is open");
-    pair(&command_params(COMMAND, dialog.fields()))
+    command_params(COMMAND, dialog.fields())
 }
 
-/// The method and quality the canvas preview of the open dialog ran with, once it shows a result.
-fn previewed(h: &mut H) -> Option<(Option<String>, Option<String>)> {
-    let app = h.state_mut();
-    let ctx = app.ctx().clone();
-    crate::canvas::ensure_filter_preview(app, 0, &ctx);
-    let preview = app.filter_preview.as_ref()?;
-    preview.result.as_ref()?;
-    Some(pair(&preview.key.params))
+/// The method and quality in `params`.
+fn pair(params: &Value) -> (Option<&str>, Option<&str>) {
+    (params["method"].as_str(), params["quality"].as_str())
 }
 
-fn pair(params: &Value) -> (Option<String>, Option<String>) {
-    let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
-    (text("method"), text("quality"))
+/// What the canvas shows while the dialog is open.
+fn preview(h: &mut H) -> Vec<[f32; 4]> {
+    let ctx = h.ctx.clone();
+    crate::canvas::ensure_filter_preview(h.state_mut(), 0, &ctx).expect("a preview");
+    let result = h.state().filter_preview.as_ref().and_then(|preview| preview.result.clone()).expect("the filter ran");
+    photocraft_compose::flatten(&result).into_px()
 }
 
-fn chosen(method: &str, quality: &str) -> (Option<String>, Option<String>) {
-    (Some(method.to_owned()), Some(quality.to_owned()))
+/// The document after the command with `params`.
+fn blurred(params: Value) -> Vec<[f32; 4]> {
+    let mut s = session();
+    s.execute(COMMAND, params).unwrap();
+    photocraft_compose::flatten(&s.active().unwrap().doc).into_px()
 }
 
-/// The values and the default of the choice or radio row `key`.
-fn choices(rows: &[Param], key: &str) -> (Vec<String>, Option<String>) {
+/// The values of the choice or radio row `key`, in the order shown.
+fn choices(rows: &[Param], key: &str) -> Vec<String> {
     match rows.iter().find(|row| row.key == key).map(|row| &row.kind) {
-        Some(ParamKind::Choice { options, default, .. } | ParamKind::Radio { options, default, .. }) => {
-            (options.iter().map(|(id, _)| id.clone()).collect(), default.clone())
-        }
+        Some(ParamKind::Choice { options, .. } | ParamKind::Radio { options, .. }) => options.iter().map(|(id, _)| id.clone()).collect(),
         _ => panic!("{key} is neither a choice nor a radio row"),
     }
 }
 
-/// Moves the focus down its group to the button `label`, then presses Space.
-fn choose_with_arrow_down_and_space(h: &mut H, label: &'static str) {
-    for _ in 0..LABELS.len() {
-        if focused(h, &[label]).is_some() {
-            break;
-        }
-        h.key_press(Key::ArrowDown);
-        h.run_steps(2);
-    }
-    assert_eq!(focused(h, &LABELS), Some(label), "Arrow Down moves the focus to {label}");
+/// Moves the focus one button down with Arrow Down, to `label`, then presses Space.
+fn arrow_down_then_space(h: &mut H, label: &'static str) {
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(focused(h), Some(label), "Arrow Down moves the focus to {label}");
     h.key_press(Key::Space);
     h.run_steps(3);
 }
@@ -106,17 +123,20 @@ fn method_and_quality_are_two_titled_radio_groups_opening_on_spin_and_good() {
     let id = open_dialog(&mut h);
     let tops = LABELS.map(|label| h.get_by_role_and_label(Role::RadioButton, label).rect().top());
     assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "Spin, Zoom, Draft, Good, Best, one below the other: {tops:?}");
-    for group in ["Blur Method", "Quality"] {
-        h.get_by_role_and_label(Role::RadioGroup, group);
+    let [spin, zoom, draft, ..] = tops;
+    for (title, below, over) in [("Blur Method", f32::NEG_INFINITY, spin), ("Quality", zoom, draft)] {
+        h.get_by_role_and_label(Role::RadioGroup, title);
+        let heading = h.get_by_role_and_label(Role::Heading, title).rect().top();
+        assert!(below < heading && heading < over, "{title} stands over its buttons: {heading} among {tops:?}");
     }
     assert!(h.query_by_role(Role::ComboBox).is_none(), "no dropdown remains");
     assert_eq!(selected(&h), ["Spin", "Good"], "nothing remembered");
-    assert_eq!(sent(&h, id), chosen("spin", "good"));
+    assert_eq!(pair(&sent(&h, id)), (Some("spin"), Some("good")));
 }
 
-/// A choice the command gains, renames or reorders, or a default it changes, shows here until the groups follow.
+/// A choice the command gains, renames or reorders shows here until the groups follow.
 #[test]
-fn the_groups_offer_the_commands_own_choices_and_defaults() {
+fn the_groups_offer_the_commands_own_choices() {
     let spec = photocraft_engine::commands::find(COMMAND).expect("the command").params;
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
     let shown = params(&mut app, COMMAND, spec);
@@ -130,52 +150,55 @@ fn the_groups_offer_the_commands_own_choices_and_defaults() {
 fn a_click_chooses_and_the_command_and_the_preview_follow() {
     let mut h = app();
     let id = open_dialog(&mut h);
+    let spin = preview(&mut h);
     for label in ["Zoom", "Best"] {
         h.get_by_role_and_label(Role::RadioButton, label).click();
         h.run_steps(3);
     }
     assert_eq!(selected(&h), ["Zoom", "Best"]);
-    assert_eq!(sent(&h, id), chosen("zoom", "best"));
-    assert_eq!(previewed(&mut h), Some(chosen("zoom", "best")), "the preview runs what was clicked");
+    let run = sent(&h, id);
+    assert_eq!(pair(&run), (Some("zoom"), Some("best")));
+    let zoom = preview(&mut h);
+    assert!(zoom != spin, "the preview changes with the method");
+    assert!(zoom == blurred(json!({"method": "zoom", "amount": run["amount"]})), "the preview is the command's Zoom");
 }
 
 #[test]
-fn values_set_from_outside_select_their_buttons_and_come_back_after_ok() {
+fn ui_dialog_set_takes_the_commands_values_and_ok_remembers_them() {
     let mut h = app();
     let id = open_dialog(&mut h);
-    set(h.state_mut(), id, "method", json!("zoom")).unwrap();
-    set(h.state_mut(), id, "quality", json!("draft")).unwrap();
-    h.run_steps(3);
-    assert_eq!(selected(&h), ["Zoom", "Draft"], "`ui.dialog.set` takes the command's values");
+    set(&mut h, id, "method", "zoom");
+    set(&mut h, id, "quality", "draft");
+    assert_eq!(selected(&h), ["Zoom", "Draft"]);
     h.get_by_role_and_label(Role::Button, "OK").click();
     h.run_steps(4);
 
     let id = open_dialog(&mut h);
     assert_eq!(selected(&h), ["Zoom", "Draft"], "remembered after OK");
-    assert_eq!(sent(&h, id), chosen("zoom", "draft"));
+    assert_eq!(pair(&sent(&h, id)), (Some("zoom"), Some("draft")));
 }
 
-/// Tab reaches each group; inside one the arrow keys move the focus and Space chooses the focused button.
+/// Each group is one Tab stop, entered at its selected button; the arrow keys move the focus inside it and Space
+/// chooses the focused button.
 #[test]
 fn the_keyboard_alone_reaches_both_groups_and_chooses_in_each() {
     let mut h = app();
     let id = open_dialog(&mut h);
-    let (methods, qualities) = LABELS.split_at(2);
     for _ in 0..20 {
-        if focused(&h, methods).is_some() {
+        if focused(&h).is_some() {
             break;
         }
         h.key_press(Key::Tab);
         h.run_steps(2);
     }
-    assert!(focused(&h, methods).is_some(), "Tab reaches the Blur Method group");
-    choose_with_arrow_down_and_space(&mut h, "Zoom");
+    assert_eq!(focused(&h), Some("Spin"), "Tab reaches Blur Method at its selected button");
+    arrow_down_then_space(&mut h, "Zoom");
     assert_eq!(selected(&h), ["Zoom", "Good"], "Space chooses the focused method");
 
     h.key_press(Key::Tab);
     h.run_steps(2);
-    assert!(focused(&h, qualities).is_some(), "the next Tab stop is the Quality group");
-    choose_with_arrow_down_and_space(&mut h, "Best");
+    assert_eq!(focused(&h), Some("Good"), "one more Tab leaves Blur Method for Quality's selected button");
+    arrow_down_then_space(&mut h, "Best");
     assert_eq!(selected(&h), ["Zoom", "Best"], "Space chooses the focused quality");
-    assert_eq!(sent(&h, id), chosen("zoom", "best"));
+    assert_eq!(pair(&sent(&h, id)), (Some("zoom"), Some("best")));
 }
