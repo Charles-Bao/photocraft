@@ -9,15 +9,24 @@ use photocraft_automation::Headless;
 use photocraft_doc::{Document, Rect};
 use photocraft_engine::color_cmds::ColorExt;
 use photocraft_io::{BandRenderer, CpuRenderer, IoError, RenderBand, RenderError};
-use serde_json::json;
+use serde_json::{Value, json};
 
-/// The pixels of the active document's preview. Every document here is one flat colour.
+/// A new document of one flat colour, with `params` of `file.new` on top.
+fn new_document(h: &mut Headless, params: &Value) {
+    let mut all = params.clone();
+    all["width"] = json!(48);
+    all["height"] = json!(32);
+    all["background"] = json!("#c82b2a");
+    h.command_run("file.new", all).unwrap();
+}
+
+/// The pixels of the active document's preview.
 fn preview_pixels(h: &mut Headless, max_side: u32) -> Vec<u8> {
     let png = h.render_png(None, max_side).expect("a preview");
     photocraft_codecs::decode(&png).expect("a PNG").to_rgba8()
 }
 
-/// The colour of the active document's preview.
+/// The colour of the active document's preview. Every document here is one flat colour.
 fn preview(h: &mut Headless, max_side: u32) -> [u8; 4] {
     preview_pixels(h, max_side).as_chunks::<4>().0[0]
 }
@@ -42,11 +51,7 @@ fn a_conversion_that_keeps_the_colours_keeps_the_preview() {
         (json!({"mode": "grayscale", "depth": 16}), "sgray"),
     ] {
         let mut h = Headless::new();
-        let mut params = new.clone();
-        params["width"] = json!(48);
-        params["height"] = json!(32);
-        params["background"] = json!("#c82b2a");
-        h.command_run("file.new", params).unwrap();
+        new_document(&mut h, &new);
         let before = (stored(&h), preview(&mut h, 16), preview(&mut h, 0));
         h.command_run("edit.convertToProfile", json!({"profile": profile})).unwrap();
         let after = (stored(&h), preview(&mut h, 16), preview(&mut h, 0));
@@ -65,7 +70,7 @@ fn an_untagged_document_previews_in_the_working_space_the_session_may_read() {
     std::fs::write(&file, craft_cms::Builtin::ProPhotoCompat.profile().to_bytes().as_slice()).unwrap();
     let file = file.to_string_lossy().into_owned();
     let untagged = |mut h: Headless, working_rgb: &str| {
-        h.command_run("file.new", json!({"width": 16, "height": 16, "background": "#c82b2a", "profile": "srgb"})).unwrap();
+        new_document(&mut h, &json!({"profile": "srgb"}));
         h.command_run("edit.assignProfile", json!({"profile": "none"})).unwrap();
         h.session.color_mut().settings.working_rgb = working_rgb.into();
         (stored(&h), preview(&mut h, 0))
@@ -99,28 +104,60 @@ impl BandRenderer for CountingRenderer {
     }
 }
 
-/// A custom renderer returns the document's own numbers, so it renders a full-size preview only where those are sRGB
-/// already. The preview of a document in another profile is composed and converted on the CPU, which a warning
-/// says, and is the preview a session without a renderer returns.
+/// The full-size preview through a custom renderer is written in the document's own numbers, so it goes that way only
+/// where those are sRGB already: an sRGB document, and a Grayscale one with the sRGB tone curve. The preview of a
+/// document in another profile is composed and converted on the CPU, which a warning says, and is the preview a
+/// session without a renderer returns.
 #[test]
 fn a_renderer_renders_only_the_full_size_previews_that_need_no_conversion() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut h = Headless::trusted_local();
-    h.command_run("file.new", json!({"width": 48, "height": 32, "depth": 16, "background": "#c82b2a", "profile": "srgb"})).unwrap();
-    h.set_renderer(Some(Box::new(CountingRenderer(calls.clone()))));
+    let rendered = || calls.load(Ordering::Relaxed);
+    let with_renderer = |new: &Value| {
+        let mut h = Headless::trusted_local();
+        new_document(&mut h, new);
+        h.set_renderer(Some(Box::new(CountingRenderer(calls.clone()))));
+        h
+    };
 
-    assert_eq!(preview(&mut h, 0), stored(&h), "an sRGB document's preview is its own numbers");
-    assert!(calls.load(Ordering::Relaxed) > 0, "the renderer rendered the sRGB document's full-size preview");
-    let diagnostics = h.drain_diagnostics();
-    assert!(!diagnostics.iter().any(|d| d.contains("converted to sRGB")), "{diagnostics:?}");
+    for new in [json!({"depth": 16, "profile": "srgb"}), json!({"mode": "grayscale", "profile": "sgray"})] {
+        let mut h = with_renderer(&new);
+        let before = rendered();
+        assert_eq!(preview(&mut h, 0), stored(&h), "{new}: the preview is the document's own numbers");
+        assert!(rendered() > before, "{new}: the renderer rendered the full-size preview");
+        let diagnostics = h.drain_diagnostics();
+        assert!(!diagnostics.iter().any(|d| d.contains("converted to sRGB")), "{new}: {diagnostics:?}");
+    }
 
+    let mut h = with_renderer(&json!({"depth": 16, "profile": "srgb"}));
     h.command_run("edit.convertToProfile", json!({"profile": "prophoto-compat"})).unwrap();
-    let rendered = calls.load(Ordering::Relaxed);
-    let with_renderer = preview_pixels(&mut h, 0);
-    assert_eq!(calls.load(Ordering::Relaxed), rendered, "the renderer was not asked for values that need a conversion");
+    let before = rendered();
+    let converted = preview_pixels(&mut h, 0);
+    assert_eq!(rendered(), before, "the renderer was not asked for numbers that need a conversion");
     let diagnostics = h.drain_diagnostics();
     assert!(diagnostics.iter().any(|d| d.contains("converted to sRGB")), "the CPU fallback is reported: {diagnostics:?}");
     h.set_renderer(None);
-    assert_eq!(preview_pixels(&mut h, 0), with_renderer, "the same preview with and without a renderer");
+    assert_eq!(preview_pixels(&mut h, 0), converted, "the same preview with and without a renderer");
     assert!(h.drain_diagnostics().is_empty(), "no renderer, no fallback to report");
+}
+
+/// A 32-bit sample that is not finite does not spoil its pixel in the conversion: an infinitely bright one previews
+/// in a linear document as it does in an sRGB document, which is not converted.
+#[test]
+fn an_infinite_sample_previews_as_it_does_without_a_conversion() {
+    let infinite = |profile: &str| {
+        let mut h = Headless::trusted_local();
+        h.command_run("file.new", json!({"width": 2, "height": 2, "depth": 32, "profile": profile})).unwrap();
+        h.session
+            .edit("Infinite samples", |doc, _| {
+                let mut surface = photocraft_raster::Surface::new(doc.pixel_format());
+                for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    surface.write_pixel(x, y, &[f32::INFINITY, f32::INFINITY, f32::INFINITY, 1.0]);
+                }
+                doc.layers = vec![photocraft_doc::Layer::new("Infinite", photocraft_doc::LayerContent::Raster(surface))].into();
+                Ok(())
+            })
+            .unwrap();
+        preview(&mut h, 0)
+    };
+    assert_eq!(infinite("linear-srgb"), infinite("srgb"));
 }
