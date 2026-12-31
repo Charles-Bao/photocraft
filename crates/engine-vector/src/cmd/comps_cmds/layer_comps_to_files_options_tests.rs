@@ -371,6 +371,35 @@ fn a_pdf_jpeg_page_holds_the_profile_of_its_samples_or_srgb_samples() {
     assert!(near(got, P3, 0.015) && icc.is_some(), "an untagged document's samples with the working profile, got {got:?}");
 }
 
+/// A 32-bit document can hold samples that are not finite. `+inf` is past white, so the page converted to sRGB shows it
+/// white, as it shows a finite sample past white.
+#[test]
+fn a_pdf_jpeg_page_converted_to_srgb_keeps_an_infinite_sample_white() {
+    let centre = |sample: f32| {
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 32, "height": 24, "depth": 32, "background": "transparent"})).unwrap();
+        s.execute("edit.assignProfile", json!({"profile": "aces-cg"})).unwrap();
+        s.edit("fill", |doc, _| {
+            let fmt = doc.pixel_format();
+            let mut a = Layer::raster("Samples", fmt);
+            a.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 32, 24), &photocraft_raster::from_rgba(&fmt, [sample, sample, sample, 1.0]));
+            doc.layers.push(a);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("layerComp.new", json!({"name": "Shown"})).unwrap();
+        let dir = out_dir();
+        let r =
+            s.execute("file.export.layerCompsToFiles", json!({"dir": dir.0.to_string_lossy(), "format": "pdf", "encoding": "jpeg", "quality": 12})).unwrap();
+        let pdf = std::fs::read(r["files"][0].as_str().unwrap()).unwrap();
+        let doc = photocraft_io::import("page.jpg", pdf_jpeg(&pdf)).unwrap().document;
+        let px = photocraft_compose::flatten(&doc).px[12 * 32 + 16];
+        [px[0], px[1], px[2]]
+    };
+    let (infinite, past_white) = (centre(f32::INFINITY), centre(4.0));
+    assert!(infinite.iter().zip(past_white).all(|(a, b)| (a - b).abs() <= 0.015), "+inf reads {infinite:?}, 4.0 reads {past_white:?}");
+}
+
 /// A PNG-8 with Include ICC Profile keeps a Display P3 document's own colours and holds its profile, as PNG-24 does.
 #[test]
 fn a_png8_with_the_profile_keeps_the_documents_colours() {
