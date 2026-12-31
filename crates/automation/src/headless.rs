@@ -685,8 +685,8 @@ impl Headless {
         if !matches!(&self.filesystem, Filesystem::TrustedLocal) {
             crate::budgets::check_preview(doc.size.width, doc.size.height, max_side)?;
         }
-        // The profile the canvas shows the document in: its own, or untagged the working space of Color Settings. An
-        // automation session may not read a working space that is a file: it gets the built-in one.
+        // The profile the canvas shows the document in: its own, or for an untagged document the working space of
+        // Color Settings. An automation session may not read a working space that is a file: it gets the built-in one.
         let composite = if self.session.authorize.is_some() && self.session.color().untagged_reads_file(doc) {
             photocraft_engine::color_cmds::composite_profile(doc)
         } else {

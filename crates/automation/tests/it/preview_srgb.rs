@@ -141,7 +141,8 @@ fn a_renderer_renders_only_the_full_size_previews_that_need_no_conversion() {
 }
 
 /// A 32-bit sample that is not finite does not spoil its pixel in the conversion: an infinitely bright one previews
-/// in a linear document as it does in an sRGB document, which is not converted.
+/// white in a document that is converted (ACEScg mixes the channels on the way to sRGB), as it does in an sRGB
+/// document, which is not.
 #[test]
 fn an_infinite_sample_previews_as_it_does_without_a_conversion() {
     let infinite = |profile: &str| {
@@ -159,5 +160,7 @@ fn an_infinite_sample_previews_as_it_does_without_a_conversion() {
             .unwrap();
         preview(&mut h, 0)
     };
-    assert_eq!(infinite("linear-srgb"), infinite("srgb"));
+    let unconverted = infinite("srgb");
+    assert_eq!(unconverted, [255; 4], "the sample reaches the preview: past white is white");
+    assert_eq!(infinite("aces-cg"), unconverted);
 }

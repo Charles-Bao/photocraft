@@ -253,7 +253,8 @@ pub fn save_bytes_with_renderer(
 /// reads it takes it as sRGB: a document in another profile (its embedded one, else the built-in working space of its
 /// mode) is converted to sRGB, as the canvas converts it for an sRGB display. View settings (the monitor profile,
 /// Proof Colors, 32-bit preview options) are not applied. A preview that could not be converted keeps the document's
-/// values, which only [`render_png_with_warnings`] reports.
+/// values. This function does not report that: [`render_png_with_warnings`] returns the warning, and
+/// [`render_png_with_renderer`] queues it on its renderer.
 pub fn render_png(doc: &Document, max_side: u32) -> Result<Vec<u8>, AutomationError> {
     render_png_with_renderer(doc, max_side, None)
 }
@@ -314,7 +315,7 @@ pub(crate) fn render_png_in(
 
     if renderer.is_some() {
         warnings.push(if full_size {
-            "previews converted to sRGB use CPU compositor; GPU rendering applies to full-size previews of documents in sRGB".into()
+            "previews converted to sRGB use CPU compositor; GPU rendering applies to full-size previews that need no conversion".into()
         } else {
             "scaled previews and thumbnails use CPU compositor; GPU rendering applies to full-size previews".into()
         });
@@ -345,8 +346,9 @@ pub(crate) fn render_png_in(
 }
 
 /// The transform from a composite described by `composite` to sRGB, with the canvas's intent and black point
-/// compensation; `None` when it holds sRGB colours already and stays as it is. A `gray` composite has equal R, G and
-/// B, so it does when its curve is the sRGB one (sGray), whatever its view as RGB makes of other colours.
+/// compensation; `None` when it holds sRGB colours already and stays as it is. A `gray` document is judged on its
+/// neutral axis, as the canvas judges it: it does when its curve is the sRGB one (sGray), whatever its view as RGB
+/// makes of other colours.
 fn srgb_transform(composite: &craft_cms::Profile, gray: bool) -> Result<Option<std::sync::Arc<craft_cms::Transform>>, craft_cms::CmsError> {
     use photocraft_engine::display_color::{DISPLAY_BPC, DISPLAY_INTENT};
     let srgb = craft_cms::Builtin::Srgb.profile();
