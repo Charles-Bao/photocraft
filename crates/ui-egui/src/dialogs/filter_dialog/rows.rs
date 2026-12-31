@@ -1116,5 +1116,9 @@ fn mezzotint(params: &mut [Param]) {
 }
 
 #[cfg(test)]
+#[path = "../../radial_blur_radio_groups_tests.rs"]
+mod radial_blur_radio_groups_tests;
+
+#[cfg(test)]
 #[path = "replace_color_swatch_tests.rs"]
 mod replace_color_swatch_tests;
