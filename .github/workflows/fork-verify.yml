@@ -1,0 +1,146 @@
+# Fork-only verification for Charles-Bao/photocraft. It lives on throwaway `verify/**` branches,
+# next to a copy of the change under test, and is never part of a pull request to
+# storytold/photocraft: locally built executables cannot run on the contributor's Windows PC
+# (Smart App Control), so the crate's tests, clippy and the xtask checks run here instead.
+name: fork verify
+
+on:
+  push:
+    branches: ["verify/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: symbols
+  RUST_BACKTRACE: "1"
+  RAYON_NUM_THREADS: "4"
+  PHOTOCRAFT_NO_PRINT: "1"
+  LPDEST: photocraft-no-such-printer
+
+jobs:
+  test:
+    name: test photocraft-automation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: bash .github/fork-verify/setup.sh
+      - uses: storytold/craft-common-actions/actions/add-swap@main
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          cache-on-failure: "true"
+          cache-workspace-crates: "true"
+      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+        with:
+          tool: cargo-nextest@0.9.150
+      # The check AGENTS.md lists for a changed crate: unit, integration and doc tests.
+      - name: cargo test -p photocraft-automation
+        run: cargo test -p photocraft-automation --locked
+      # As upstream's gate builds the crate (the CLI turns the gpu feature on), one process per test.
+      - name: Tests with the gpu feature, on lavapipe
+        if: ${{ !cancelled() }}
+        run: |
+          icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
+          echo "Vulkan ICD: $icds"
+          WGPU_BACKEND=vulkan VK_ICD_FILENAMES="$icds" cargo nextest run -p photocraft-automation --features gpu --locked --profile ci
+
+  clippy:
+    name: clippy photocraft-automation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: bash .github/fork-verify/setup.sh
+      - uses: storytold/craft-common-actions/actions/add-swap@main
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          cache-on-failure: "true"
+          cache-workspace-crates: "true"
+      - name: Clippy (default features)
+        run: cargo clippy -p photocraft-automation --all-targets --locked -- -D warnings
+      - name: Clippy (gpu feature)
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p photocraft-automation --all-targets --features gpu --locked -- -D warnings
+
+  lint:
+    name: fmt, layers, test-binaries, wasm32
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: bash .github/fork-verify/setup.sh
+      - uses: storytold/craft-common-actions/actions/add-swap@main
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+          cache-on-failure: "true"
+          cache-workspace-crates: "true"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Layers
+        if: ${{ !cancelled() }}
+        run: cargo xtask layers
+      - name: Test binaries
+        if: ${{ !cancelled() }}
+        run: cargo xtask test-binaries
+      - name: wasm32 check
+        if: ${{ !cancelled() }}
+        run: cargo xtask wasm
+
+  repro:
+    name: preview colours in a real photocraft-cli build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner
+        run: bash .github/fork-verify/setup.sh
+      - uses: storytold/craft-common-actions/actions/add-swap@main
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cli
+          cache-on-failure: "true"
+          cache-workspace-crates: "true"
+      - name: Build photocraft-cli
+        run: cargo build -p photocraft-cli --locked
+      - name: Preview colours before and after an appearance-preserving conversion (CPU)
+        run: |
+          ./target/debug/photocraft-cli --version
+          python3 .github/fork-verify/repro.py ./target/debug/photocraft-cli | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The same with --gpu (lavapipe)
+        if: ${{ !cancelled() }}
+        run: |
+          icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
+          WGPU_BACKEND=vulkan VK_ICD_FILENAMES="$icds" python3 .github/fork-verify/repro.py ./target/debug/photocraft-cli --gpu | tee -a "$GITHUB_STEP_SUMMARY"
+      # The CLI is not a changed crate; its tests drive `doc.render` through the binary.
+      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+        if: ${{ !cancelled() }}
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: photocraft-cli tests (on lavapipe)
+        if: ${{ !cancelled() }}
+        run: |
+          icds=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | paste -sd:)
+          WGPU_BACKEND=vulkan VK_ICD_FILENAMES="$icds" cargo nextest run -p photocraft-cli --locked --profile ci
