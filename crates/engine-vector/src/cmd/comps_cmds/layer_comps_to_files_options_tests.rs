@@ -371,9 +371,9 @@ fn a_pdf_jpeg_page_holds_the_profile_of_its_samples_or_srgb_samples() {
     assert!(near(got, P3, 0.015) && icc.is_some(), "an untagged document's samples with the working profile, got {got:?}");
 }
 
-/// A 32-bit document can hold infinite samples. On the page converted to sRGB one reads as a very large finite sample
-/// does: a pixel that is `+inf` in every channel is white, as a 4.0 one is; a pixel with one `+inf` channel has the
-/// colour that channel gives when it is very large; and a `-inf` pixel reads as a -4.0 one does.
+/// A 32-bit document can hold infinite samples. On the page converted to sRGB one reads as a sample of the largest half
+/// float does, with its sign: a pixel that is `+inf` in every channel is white, as a 4.0 one is, and a pixel with one
+/// `+inf` or `-inf` channel has the colour a very large or very negative sample gives there.
 #[test]
 fn a_pdf_jpeg_page_converted_to_srgb_reads_an_infinite_sample_as_a_very_large_one() {
     const INF: f32 = f32::INFINITY;
@@ -398,7 +398,7 @@ fn a_pdf_jpeg_page_converted_to_srgb_reads_an_infinite_sample_as_a_very_large_on
         let px = photocraft_compose::flatten(&doc).px[12 * 32 + 16];
         [px[0], px[1], px[2]]
     };
-    for (infinite, finite) in [([INF; 3], [4.0; 3]), ([INF, 0.2, 0.2], [1.0e6, 0.2, 0.2]), ([-INF; 3], [-4.0; 3])] {
+    for (infinite, finite) in [([INF; 3], [4.0; 3]), ([INF, 0.2, 0.2], [1.0e6, 0.2, 0.2]), ([-INF, 0.2, 0.2], [-1.0e6, 0.2, 0.2])] {
         let (got, want) = (centre(infinite), centre(finite));
         assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.015), "{infinite:?} reads {got:?}, {finite:?} reads {want:?}");
     }
