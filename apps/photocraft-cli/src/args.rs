@@ -212,7 +212,7 @@ pub(crate) struct InfoArgs {
 /// Prints each command's JSON result. Give <FILE> or --new, and at least one --cmd, --commands,
 /// --out or --preview. Photomerge and Merge to HDR Pro can start the command list with their own
 /// input paths. --out can be given several times: each file is written in the format of its
-/// extension, and all of them are written or none.
+/// extension, and if one of them is refused, none is written.
 /// An --out that is an input file is refused unless --in-place is given.
 /// With --control, <FILE> is a JSON-lines script for a running app, and the options of a
 /// local run are refused.
@@ -248,7 +248,7 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "FILE")]
     pub(crate) commands: Option<PathBuf>,
     /// Save the result to this file. Repeat it to write several files, each in the format of its
-    /// extension; --format is then refused
+    /// extension: --format is then refused, and so is a file without an extension
     #[arg(long, value_name = "FILE", action = ArgAction::Append)]
     pub(crate) out: Vec<PathBuf>,
     /// Also write a small PNG of the result to this file, its longest side at most 1,200 px. It
@@ -292,6 +292,8 @@ enum RunOptionError {
     RepeatedParams,
     #[error("--format names one format: with more than one --out, each file is written in the format of its extension")]
     FormatForSeveralOuts,
+    #[error("--out {} has no extension: with more than one --out, each file is written in the format of its extension", .0.display())]
+    OutWithoutExtension(PathBuf),
 }
 
 /// Apply an action list to every image in a directory
@@ -700,11 +702,21 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
     match (&mut cli.command, matches.subcommand()) {
         (Command::Run(r), Some((name, m))) => {
             r.steps = if let Some(sub) = cmd.find_subcommand_mut(name) { steps(m, sub)? } else { steps(m, &mut cmd)? };
-            if r.out.len() > 1 && r.export.format.is_some() {
-                let error = RunOptionError::FormatForSeveralOuts;
+            // Among several outputs nothing but its extension names a file's format.
+            let refused = if r.out.len() < 2 {
+                None
+            } else if r.export.format.is_some() {
+                Some((ErrorKind::ArgumentConflict, RunOptionError::FormatForSeveralOuts))
+            } else {
+                r.out
+                    .iter()
+                    .find(|out| out.extension().is_none_or(|extension| extension.is_empty()))
+                    .map(|out| (ErrorKind::ValueValidation, RunOptionError::OutWithoutExtension(out.clone())))
+            };
+            if let Some((kind, error)) = refused {
                 return Err(match cmd.find_subcommand_mut(name) {
-                    Some(sub) => sub.error(ErrorKind::ArgumentConflict, error),
-                    None => cmd.error(ErrorKind::ArgumentConflict, error),
+                    Some(sub) => sub.error(kind, error),
+                    None => cmd.error(kind, error),
                 });
             }
             if r.control.is_none() {

@@ -52,8 +52,8 @@ pub struct Headless {
     /// Kept here because `jobs.list` holds only the last few jobs that ended.
     waited: HashMap<JobId, Option<JobEvent>>,
     renderer: Option<Box<dyn photocraft_io::BandRenderer>>,
-    /// Export warnings kept when a write fails, and preview fallback warnings: the next
-    /// [`Headless::drain_diagnostics`] still reports them, whatever the renderer does with
+    /// Export warnings kept when a write fails or [`Headless::save_all`] does not get to it, and preview fallback
+    /// warnings: the next [`Headless::drain_diagnostics`] still reports them, whatever the renderer does with
     /// [`photocraft_io::BandRenderer::push_diagnostic`].
     pending_diagnostics: Vec<String>,
 }
@@ -90,6 +90,17 @@ enum StagedFile {
     Local(files::Staged),
     /// Encoded for the session's write authority.
     Encoded { bytes: Vec<u8>, warnings: Vec<String> },
+}
+
+/// Why [`Headless::save_all`] stopped.
+#[derive(Debug)]
+pub struct SaveAllError {
+    /// The position of the target the error is about.
+    pub at: usize,
+    pub error: AutomationError,
+    /// What [`Headless::save`] returns for each target written before a write failed, in the order of the targets.
+    /// Empty when no target was written.
+    pub written: Vec<Value>,
 }
 
 impl Default for Headless {
@@ -155,8 +166,8 @@ impl Headless {
         self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer)
     }
 
-    /// Drain diagnostics from the active renderer if any, and the export warnings a failed
-    /// capability-scoped write kept. Each is returned once.
+    /// Drain diagnostics from the active renderer if any, and the export warnings kept for a write that failed
+    /// or that [`Self::save_all`] did not get to. Each is returned once.
     pub fn drain_diagnostics(&mut self) -> Vec<String> {
         let mut drained = std::mem::take(&mut self.pending_diagnostics);
         if let Some(renderer) = self.renderer.as_mut() {
@@ -564,22 +575,65 @@ impl Headless {
         self.commit_save(staged)
     }
 
-    /// [`Self::save`] to each of `targets` (a path, and a format that overrides its extension), or to none of them:
-    /// every target is taken up to its write before the first is written, so one that is refused or does not encode
-    /// leaves all of them as they were (#27731). Each file is therefore the document as it is now, not as an earlier
-    /// target's save leaves it (a save names the document after its file). An error comes with the position of its
-    /// target. A write that fails, or that the session's write authority refuses, leaves the targets before it
-    /// written. The session ends as after a save to each target in turn.
-    pub fn save_all(&mut self, index: Option<usize>, targets: &[(&Path, Option<&str>)], opts: &ExportOptions) -> Result<Vec<Value>, (usize, AutomationError)> {
+    /// [`Self::save`] to each of `targets` (a path, and a format that overrides its extension), in their order.
+    /// Every target is taken up to its write before the first is written: a target that the document, its format
+    /// or its options refuse, or that does not encode, leaves all of them as they were (#27731). Among several
+    /// targets of a trusted local session so does a read-only file, which a save never replaces. Each file is
+    /// therefore the document as it is now, not as an earlier target's save leaves it (a save names the document
+    /// after its file), and every encoded file is in memory until the first is written. A `.pcraft` directory bundle
+    /// is the exception: it is encoded when it is written.
+    ///
+    /// A write that fails, or that the session's write authority refuses, leaves the targets before it written:
+    /// the error holds their results. When every target is written, the session ends as after a save to each in
+    /// turn. The caller keeps the targets apart: each is checked as the session is before the first write, so a
+    /// file that is named twice is written twice.
+    pub fn save_all(&mut self, index: Option<usize>, targets: &[(&Path, Option<&str>)], opts: &ExportOptions) -> Result<Vec<Value>, Box<SaveAllError>> {
         let mut staged = Vec::with_capacity(targets.len());
         for (at, (path, format)) in targets.iter().enumerate() {
-            staged.push(self.stage_save(index, Some(path), *format, opts).map_err(|error| (at, error))?);
+            // A single target is left to its write, which refuses it in the same way.
+            let several_local = targets.len() > 1 && matches!(&self.filesystem, Filesystem::TrustedLocal);
+            let read_only = if several_local { files::refuse_read_only(path) } else { Ok(()) };
+            match read_only.and_then(|()| self.stage_save(index, Some(path), *format, opts)) {
+                Ok(save) => staged.push(save),
+                Err(error) => {
+                    self.keep_warnings_of(staged);
+                    return Err(Box::new(SaveAllError { at, error, written: Vec::new() }));
+                }
+            }
         }
-        staged.into_iter().enumerate().map(|(at, save)| self.commit_save(save).map_err(|error| (at, error))).collect()
+        let mut written = Vec::with_capacity(staged.len());
+        let mut staged = staged.into_iter();
+        while let Some(save) = staged.next() {
+            match self.commit_save(save) {
+                Ok(result) => written.push(result),
+                Err(error) => {
+                    self.keep_warnings_of(staged);
+                    return Err(Box::new(SaveAllError { at: written.len(), error, written }));
+                }
+            }
+        }
+        Ok(written)
     }
 
-    /// [`Self::save`] up to its write: the target is known and allowed and the file is encoded, except a trusted
-    /// local session's `.pcraft` ([`files::Staged`]).
+    /// Staged saves that are not written after all: what their encoding reported stays for the caller, as it does
+    /// after a failed write.
+    fn keep_warnings_of(&mut self, unwritten: impl IntoIterator<Item = StagedSave>) {
+        for save in unwritten {
+            let warnings = match save.file {
+                StagedFile::Local(file) => file.unwritten(),
+                StagedFile::Encoded { warnings, .. } => warnings,
+            };
+            for warning in files::kept_after_failed_write(warnings) {
+                if !self.pending_diagnostics.contains(&warning) {
+                    self.pending_diagnostics.push(warning);
+                }
+            }
+        }
+    }
+
+    /// [`Self::save`] up to its write: the target is known, neither the document nor the format or the options
+    /// refuse the save, and the file is encoded, except a `.pcraft` directory bundle of a trusted local session
+    /// ([`files::Staged`]). The session's write authority is asked at the write.
     fn stage_save(&mut self, index: Option<usize>, path: Option<&Path>, format: Option<&str>, opts: &ExportOptions) -> Result<StagedSave, AutomationError> {
         let i = self.doc_index(index)?;
         // The file keeps the Layer Mask Display Options the document shows, also inherited ones.
@@ -624,7 +678,9 @@ impl Headless {
                 return Err(AutomationError::PathNotAuthorized("automation filesystem access is not granted: write authority is absent".into()));
             }
             Filesystem::TrustedLocal => {
-                StagedFile::Local(files::stage(&doc, &target, format, opts, self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer))?)
+                let writer = self.writers.entry(doc.id.0).or_default();
+                let renderer = self.renderer.as_mut().map(|b| &mut **b as &mut dyn photocraft_io::BandRenderer);
+                StagedFile::Local(files::stage(&doc, &target, format, opts, Some(writer), renderer)?)
             }
             Filesystem::Workspace(_) => {
                 // Only the target is granted: a linked smart object's stored path is document

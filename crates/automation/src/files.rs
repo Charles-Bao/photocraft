@@ -167,31 +167,35 @@ pub fn save_with_renderer_keeping(
     path: &Path,
     format_override: Option<&str>,
     opts: &ExportOptions,
-    writer: Option<&mut PcraftWriter>,
+    mut writer: Option<&mut PcraftWriter>,
     mut renderer: Option<&mut dyn BandRenderer>,
     kept: &mut Vec<String>,
 ) -> Result<Vec<String>, AutomationError> {
-    let staged = stage(doc, path, format_override, opts, renderer.as_mut().map(|r| &mut **r as &mut dyn BandRenderer))?;
+    let staged = stage(doc, path, format_override, opts, writer.as_deref_mut(), renderer.as_mut().map(|r| &mut **r as &mut dyn BandRenderer))?;
     staged.write(path, writer, renderer, kept)
 }
 
-/// A local save taken up to its write by [`stage`]: whatever refuses it has passed, and every format but `.pcraft`
-/// is encoded. [`Staged::write`] writes it. Several files are staged before the first is written, so that all of
-/// them are written or none (#27731).
+/// A local save taken up to its write by [`stage`]: its format is known, its options are checked and the file is
+/// encoded, unless it is a `.pcraft` directory bundle. [`Staged::write`] writes it. Several files are staged before
+/// the first is written, so that one that is refused leaves the others unwritten (#27731).
 pub(crate) enum Staged {
-    /// A `.pcraft` bundle under the name of its file, with its previews rendered. The writer encodes it as it
-    /// writes.
-    Native { named: Box<Document>, options: SaveOptions },
-    /// Any other format, encoded. `rendered`: a custom renderer drew it.
+    /// A `.pcraft` file, encoded.
+    Native(Vec<u8>),
+    /// A `.pcraft` directory bundle under the name of its folder, with its previews rendered. One call of the
+    /// writer encodes it and puts it into the folder, so both are left to [`Staged::write`].
+    NativeFolder { named: Box<Document>, options: SaveOptions },
+    /// Any other format, encoded. `rendered`: a custom renderer was given for it, so the warnings hold that
+    /// renderer's diagnostics.
     Encoded { bytes: Vec<u8>, warnings: Vec<String>, rendered: bool },
 }
 
-/// [`save_with_renderer_keeping`] up to its write.
+/// [`save_with_renderer_keeping`] up to its write. `writer` makes repeated `.pcraft` saves incremental.
 pub(crate) fn stage(
     doc: &Document,
     path: &Path,
     format_override: Option<&str>,
     opts: &ExportOptions,
+    writer: Option<&mut PcraftWriter>,
     renderer: Option<&mut dyn BandRenderer>,
 ) -> Result<Staged, AutomationError> {
     let ext = format_override
@@ -205,7 +209,14 @@ pub(crate) fn stage(
             named.name = name.to_string_lossy().into_owned();
         }
         let options = native_options(&named, opts)?;
-        return Ok(Staged::Native { named: Box::new(named), options });
+        // A folder is a directory bundle, as `PcraftWriter::save_path` tells the two apart.
+        let text = path.to_string_lossy();
+        if path.is_dir() || text.ends_with('/') || text.ends_with('\\') {
+            return Ok(Staged::NativeFolder { named: Box::new(named), options });
+        }
+        let mut local = PcraftWriter::new();
+        let (bytes, _) = writer.unwrap_or(&mut local).save_zip(&named, &options)?;
+        return Ok(Staged::Native(bytes));
     }
     let rendered = renderer.is_some();
     let r = photocraft_io::export_with_renderer(doc, &ext, opts, &photocraft_raster::Interrupt::NONE, renderer)?;
@@ -213,8 +224,8 @@ pub(crate) fn stage(
 }
 
 impl Staged {
-    /// Writes the file to `path` and returns its warnings. `writer` makes repeated `.pcraft` saves incremental;
-    /// `kept` gets the export warnings of an encode by a custom renderer whose write then failed.
+    /// Writes the file to `path` and returns its warnings. `writer` is the one [`stage`] got; `kept` gets the export
+    /// warnings of an encode with a custom renderer whose write then failed.
     pub(crate) fn write(
         self,
         path: &Path,
@@ -223,16 +234,15 @@ impl Staged {
         kept: &mut Vec<String>,
     ) -> Result<Vec<String>, AutomationError> {
         match self {
-            Staged::Native { named, options } => {
+            Staged::Native(bytes) => {
+                // Crash-safe, with the error `PcraftWriter::save_path` gives for the file it encoded.
+                photocraft_format::atomic_write(path, &bytes).map_err(photocraft_format::FormatError::from)?;
+                Ok(native_warnings(renderer))
+            }
+            Staged::NativeFolder { named, options } => {
                 let mut local = PcraftWriter::new();
-                let w = writer.unwrap_or(&mut local);
-                w.save_path(&named, path, &options)?;
-                let mut warnings = Vec::new();
-                if let Some(r) = renderer {
-                    warnings.push("native .pcraft format uses CPU compositor for previews".into());
-                    warnings.extend(r.drain_diagnostics());
-                }
-                Ok(warnings)
+                writer.unwrap_or(&mut local).save_path(&named, path, &options)?;
+                Ok(native_warnings(renderer))
             }
             Staged::Encoded { bytes, warnings, rendered } => {
                 // Crash-safe: a failed write never destroys the previous file.
@@ -248,6 +258,35 @@ impl Staged {
             }
         }
     }
+
+    /// The warnings of a staged file that is not written after all which are still worth reporting: those of an
+    /// encode with a custom renderer, as after a failed write.
+    pub(crate) fn unwritten(self) -> Vec<String> {
+        match self {
+            Staged::Encoded { warnings, rendered: true, .. } => warnings,
+            Staged::Encoded { .. } | Staged::Native(_) | Staged::NativeFolder { .. } => Vec::new(),
+        }
+    }
+}
+
+/// What a written `.pcraft` reports when a custom renderer is set, which its previews never use.
+fn native_warnings(renderer: Option<&mut dyn BandRenderer>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(r) = renderer {
+        warnings.push("native .pcraft format uses CPU compositor for previews".into());
+        warnings.extend(r.drain_diagnostics());
+    }
+    warnings
+}
+
+/// Refuses an existing read-only file, which a save never replaces (`photocraft_format::atomic`, #6600). The write
+/// refuses it as well: this is for a caller that writes several files and has to know before the first is written.
+pub fn refuse_read_only(path: &Path) -> Result<(), AutomationError> {
+    use photocraft_format::atomic::{AtomicFs as _, RealFs};
+    if RealFs.is_readonly(path) {
+        return Err(AutomationError::Io(format!("cannot save {}: the file is read-only", path.display())));
+    }
+    Ok(())
 }
 
 /// The export warnings of an encode whose write then failed that are still worth reporting: the renderer's
